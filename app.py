@@ -96,24 +96,75 @@ st.markdown(
         white-space: normal !important;
         word-break: break-word !important;
     }
-    .bom-name-box {
-        background-color: #F8FAFC;
-        border-left: 4px solid #2D3748;
-        padding: 8px 12px;
-        border-radius: 4px;
-        font-size: 0.92rem;
-        font-weight: 600;
-        color: #1A202C;
-        margin-bottom: 6px;
-        word-break: break-word;
+
+    /* Color-coded Review Item Cards: YES (Green) vs NO (Red) */
+    .bom-card-yes {
+        background-color: #ECFDF5;
+        border: 2px solid #10B981;
+        border-left: 8px solid #059669;
+        padding: 10px 14px;
+        border-radius: 8px;
+        margin-bottom: 8px;
     }
-    .master-name-box {
-        background-color: #EBF8FF;
-        border-left: 4px solid #2B6CB0;
+    .bom-card-no {
+        background-color: #FEF2F2;
+        border: 2px solid #F87171;
+        border-left: 8px solid #DC2626;
+        padding: 10px 14px;
+        border-radius: 8px;
+        margin-bottom: 8px;
+    }
+    .pill-yes {
+        background-color: #059669;
+        color: #FFFFFF;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        display: inline-block;
+        margin-bottom: 5px;
+    }
+    .pill-no {
+        background-color: #DC2626;
+        color: #FFFFFF;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        display: inline-block;
+        margin-bottom: 5px;
+    }
+    .bom-title-text {
+        font-size: 0.96rem;
+        font-weight: 700;
+        color: #1A202C;
+        word-break: break-word;
+        margin: 2px 0 4px 0;
+    }
+    .bom-meta-text {
+        font-size: 0.83rem;
+        color: #4A5568;
+    }
+    .master-name-box-yes {
+        background-color: #D1FAE5;
+        border-left: 4px solid #059669;
         padding: 8px 12px;
         border-radius: 4px;
         font-size: 0.91rem;
-        color: #1A202C;
+        color: #064E3B;
+        margin-top: 6px;
+        margin-bottom: 6px;
+        word-break: break-word;
+    }
+    .master-name-box-no {
+        background-color: #F8FAFC;
+        border-left: 4px solid #94A3B8;
+        padding: 8px 12px;
+        border-radius: 4px;
+        font-size: 0.91rem;
+        color: #334155;
         margin-top: 6px;
         margin-bottom: 6px;
         word-break: break-word;
@@ -147,7 +198,7 @@ st.markdown(
 
 
 # ============================================================
-# COMPANY LOGO UTILITIES (UPLOAD, NORMALIZE, SAVE & LOAD)
+# COMPANY LOGO UTILITIES
 # ============================================================
 def normalize_logo_png(raw_bytes: bytes, max_w: int = 380, max_h: int = 120) -> bytes:
     if not HAS_PIL:
@@ -265,10 +316,9 @@ def get_top_close_matches(bom_sub: str, bom_main: str, master_df: pd.DataFrame, 
 
 
 # ============================================================
-# LOCAL + OPTIONAL GOOGLE SHEETS CLOUD STORAGE & TOML GENERATOR
+# LOCAL + GOOGLE SHEETS CLOUD STORAGE & TOML GENERATOR
 # ============================================================
 def generate_streamlit_toml(gsheet_url: str, sa_dict: dict) -> str:
-    """Converts Google Sheet URL + Service Account JSON into valid copy-paste Streamlit Secrets TOML."""
     lines = [f"gsheet_url = {json.dumps(str(gsheet_url).strip())}", "", "[gcp_service_account]"]
     for k, v in sa_dict.items():
         lines.append(f"{k} = {json.dumps(v)}")
@@ -385,7 +435,6 @@ def pull_history_from_gsheet(cfg: dict) -> list:
 
 
 def bootstrap_from_cloud_once():
-    """On Streamlit Cloud cold start, auto-pull live data from Google Sheets once per session."""
     if st.session_state.get("_cloud_bootstrapped"):
         return
     cfg = load_cloud_config()
@@ -764,25 +813,44 @@ def read_any_bom_file(uploaded_file, ignore_hidden: bool = True):
 
 
 # ============================================================
-# MARGIN & COMMERCIAL CALCULATION ENGINE
+# CORRECTED MARGIN & COMMERCIAL CALCULATION ENGINE
 # ============================================================
 def compute_commercials(items_df: pd.DataFrame, profit_pct: float, pf_pct: float, gst_pct: float):
+    """
+    Vendor Discount Passed Through to Customer:
+      - purchase_price      = Vendor List / Gross Purchase Rate (before discount)
+      - discount (%)        = Vendor Discount % received by us AND passed to customer
+      - Net Purchase Unit   = purchase_price * (1 - discount / 100)   [Actual vendor cost]
+      - Total Purchase      = QTY * Net Purchase Unit                 [Actual total vendor cost]
+      - Amnt (Quoted Rate)  = purchase_price * (1 + profit_pct / 100) [Quoted list rate]
+      - Net Unit Rate       = Amnt * (1 - discount / 100)             [Net selling rate to customer]
+      - Total Amnt          = QTY * Net Unit Rate                     [Total customer amount]
+      - Net Profit          = Total Amnt - Total Purchase             [True profit without profit% in cost]
+      - Margin %            = (Net Profit / Total Purchase) * 100
+    """
     df = items_df.copy()
     df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0.0)
     df["purchase_price"] = pd.to_numeric(df["purchase_price"], errors="coerce").fillna(0.0)
     df["discount"] = pd.to_numeric(df["discount"], errors="coerce").fillna(0.0)
 
+    disc_factor = 1.0 - (df["discount"] / 100.0)
+
+    df["Net Purchase Unit"] = df["purchase_price"] * disc_factor
+    df["Total Purchase"] = df["qty"] * df["Net Purchase Unit"]
+
     df["Amnt"] = df["purchase_price"] * (1.0 + profit_pct / 100.0)
-    df["Net Unit Rate"] = df["Amnt"] * (1.0 - df["discount"] / 100.0)
+    df["Net Unit Rate"] = df["Amnt"] * disc_factor
     df["Total Amnt"] = df["qty"] * df["Net Unit Rate"]
-    df["Total Purchase"] = df["qty"] * df["purchase_price"]
+
     df["Net Profit"] = df["Total Amnt"] - df["Total Purchase"]
     df["Margin %"] = df.apply(
-        lambda r: ((r["Net Unit Rate"] - r["purchase_price"]) / r["purchase_price"] * 100.0) if r["purchase_price"] > 0 else 0.0,
+        lambda r: (r["Net Profit"] / r["Total Purchase"] * 100.0) if r["Total Purchase"] > 0 else 0.0,
         axis=1,
     )
     df["Loss Alert"] = df.apply(
-        lambda r: "🔴 LOSS" if (r["purchase_price"] > 0 and r["Net Unit Rate"] < r["purchase_price"] - 1e-6) else ("⚠️ ₹0 Rate" if r["purchase_price"] == 0 else "✅ OK"),
+        lambda r: "🔴 LOSS"
+        if (r["purchase_price"] > 0 and r["Net Profit"] < -1e-6)
+        else ("⚠️ ₹0 Rate" if r["purchase_price"] == 0 else "✅ OK"),
         axis=1,
     )
 
@@ -982,7 +1050,18 @@ def build_internal_quotation_excel(
             ws.cell(row=current_row, column=1).border = border_cell
             ws.cell(row=current_row, column=2).border = border_cell
 
-            headers = {3: "Make", 4: "QTY", 5: "Amnt", 6: "Discount", 7: "Total Amnt", 9: "Purchase", 11: "Profit", 13: "Margin Check"}
+            headers = {
+                3: "Make",
+                4: "QTY",
+                5: "Amnt",
+                6: "Discount",
+                7: "Total Amnt",
+                9: "Purchase",
+                11: "Profit",
+                13: "Net Purchase Cost",
+                14: "Net Profit",
+                15: "Margin Check",
+            }
             for col_i, h_text in headers.items():
                 c = ws.cell(row=current_row, column=col_i, value=h_text)
                 c.font = font_hdr
@@ -1039,10 +1118,20 @@ def build_internal_quotation_excel(
             c9.number_format = "#,##0.00"
             c9.alignment = Alignment(horizontal="right", vertical="center")
 
-            c13 = ws.cell(row=r, column=13, value=f'=IF(I{r}=0,"ZERO RATE",IF((E{r}*(1-F{r}/100))<I{r},"LOSS","OK"))')
-            c13.alignment = Alignment(horizontal="center", vertical="center")
+            # Actual Discounted Purchase Cost paid to vendor: QTY * Purchase * (1 - Discount/100)
+            c13 = ws.cell(row=r, column=13, value=f"=D{r}*I{r}*(1-F{r}/100)")
+            c13.number_format = "#,##0.00"
+            c13.alignment = Alignment(horizontal="right", vertical="center")
 
-            for col_i in (1, 2, 3, 4, 5, 6, 7, 9, 13):
+            # True Net Profit = Total Amnt - Discounted Purchase Cost
+            c14 = ws.cell(row=r, column=14, value=f"=G{r}-M{r}")
+            c14.number_format = "#,##0.00"
+            c14.alignment = Alignment(horizontal="right", vertical="center")
+
+            c15 = ws.cell(row=r, column=15, value=f'=IF(I{r}=0,"ZERO RATE",IF(N{r}<0,"LOSS","OK"))')
+            c15.alignment = Alignment(horizontal="center", vertical="center")
+
+            for col_i in (1, 2, 3, 4, 5, 6, 7, 9, 13, 14, 15):
                 cell = ws.cell(row=r, column=col_i)
                 cell.font = font_loss if is_loss else font_data
                 cell.border = border_cell
@@ -1060,12 +1149,23 @@ def build_internal_quotation_excel(
         c_tot.font = font_total
         c_tot.number_format = "#,##0.00"
         c_tot.alignment = Alignment(horizontal="right", vertical="center")
-        for col_i in range(1, 10):
+
+        c_tot_p = ws.cell(row=total_row, column=13, value=f"=SUM(M{first_data_row}:M{last_data_row})")
+        c_tot_p.font = font_total
+        c_tot_p.number_format = "#,##0.00"
+        c_tot_p.alignment = Alignment(horizontal="right", vertical="center")
+
+        c_tot_np = ws.cell(row=total_row, column=14, value=f"=SUM(N{first_data_row}:N{last_data_row})")
+        c_tot_np.font = font_total
+        c_tot_np.number_format = "#,##0.00"
+        c_tot_np.alignment = Alignment(horizontal="right", vertical="center")
+
+        for col_i in list(range(1, 10)) + [13, 14]:
             ws.cell(row=total_row, column=col_i).fill = fill_total
             ws.cell(row=total_row, column=col_i).border = border_total
         ws.row_dimensions[total_row].height = 24
 
-    widths = {1: 10, 2: 68, 3: 12, 4: 10, 5: 13, 6: 11, 7: 16, 8: 3, 9: 13, 10: 3, 11: 10, 12: 8, 13: 14}
+    widths = {1: 10, 2: 68, 3: 12, 4: 10, 5: 13, 6: 11, 7: 16, 8: 3, 9: 13, 10: 3, 11: 10, 12: 8, 13: 18, 14: 15, 15: 14}
     for col_i, w in widths.items():
         ws.column_dimensions[get_column_letter(col_i)].width = w
     ws.freeze_panes = "A3"
@@ -1097,6 +1197,8 @@ def build_internal_quotation_excel(
     r_s += 1
 
     basic_ref = f"=Sheet1!G{total_row}" if first_data_row is not None else 0
+    net_purch_ref = f"=Sheet1!M{total_row}" if first_data_row is not None else 0
+
     r_basic = r_s
     ws_sum.cell(row=r_basic, column=1, value="Basic Material Total (Ex-Works)").font = font_data
     ws_sum.cell(row=r_basic, column=2, value=basic_ref).number_format = "#,##0.00"
@@ -1122,15 +1224,16 @@ def build_internal_quotation_excel(
     ws_sum.cell(row=r_gt, column=2).fill = fill_total
 
     r_int = r_gt + 2
-    ws_sum.cell(row=r_int, column=1, value="Internal Purchase Cost").font = font_cat
-    ws_sum.cell(row=r_int, column=2, value=summary["total_purchase"]).number_format = "#,##0.00"
-    ws_sum.cell(row=r_int + 1, column=1, value="Estimated Net Profit / (Loss)").font = font_cat
+    ws_sum.cell(row=r_int, column=1, value="Actual Net Purchase Cost (After Vendor Discount)").font = font_cat
+    ws_sum.cell(row=r_int, column=2, value=net_purch_ref).number_format = "#,##0.00"
+    ws_sum.cell(row=r_int + 1, column=1, value="Net Profit (Basic Total - Net Purchase Cost)").font = font_cat
     ws_sum.cell(row=r_int + 1, column=2, value=f"=B{r_basic}-B{r_int}").number_format = "#,##0.00"
-    ws_sum.cell(row=r_int + 2, column=1, value="Loss-Making Line Items Flagged").font = font_loss if summary["loss_item_count"] > 0 else font_cat
-    ws_sum.cell(row=r_int + 2, column=2, value=summary["loss_item_count"])
+    ws_sum.cell(row=r_int + 2, column=1, value="Overall Margin % (on Net Purchase Cost)").font = font_cat
+    c_mp = ws_sum.cell(row=r_int + 2, column=2, value=f"=IF(B{r_int}>0, (B{r_int+1}/B{r_int})*100, 0)")
+    c_mp.number_format = '0.00"%"'
 
-    ws_sum.column_dimensions["A"].width = 38
-    ws_sum.column_dimensions["B"].width = 48
+    ws_sum.column_dimensions["A"].width = 46
+    ws_sum.column_dimensions["B"].width = 44
 
     if audit_df is not None and not audit_df.empty:
         ws2 = wb.create_sheet("Match_Audit")
@@ -1355,7 +1458,7 @@ def build_customer_quotation_excel(
 
 
 # ============================================================
-# EXPORT 3: CUSTOMER-FACING PDF (fpdf2 2.9+ SAFE, NO CRASH)
+# EXPORT 3: CUSTOMER-FACING PDF (ZERO-OVERLAP WRAPPED ROWS)
 # ============================================================
 def safe_pdf_text(text: str) -> str:
     return str(text).replace("₹", "Rs.").encode("latin-1", "replace").decode("latin-1")
@@ -1372,7 +1475,6 @@ def _pdf_cell(pdf: FPDF, w: float, h: float, txt: str = "", border=0, align: str
 
 
 def _pdf_multi_line(pdf: FPDF, h: float, txt: str):
-    """Always resets cursor to left margin and passes explicit printable width (prevents FPDFException)."""
     pdf.set_x(pdf.l_margin)
     usable_w = pdf.w - pdf.l_margin - pdf.r_margin
     if IS_FPDF2:
@@ -1380,6 +1482,68 @@ def _pdf_multi_line(pdf: FPDF, h: float, txt: str):
     else:
         pdf.multi_cell(usable_w, h, txt)
     pdf.set_x(pdf.l_margin)
+
+
+def _wrap_text_to_width(pdf: FPDF, text: str, max_w: float) -> list:
+    """Word-wraps text strictly within max_w mm so it NEVER overflows into adjacent columns."""
+    text = safe_pdf_text(text).strip()
+    if not text:
+        return [""]
+    words = text.split()
+    lines = []
+    cur = ""
+    for word in words:
+        if pdf.get_string_width(word) > max_w:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            chunk = ""
+            for ch in word:
+                if pdf.get_string_width(chunk + ch) <= max_w:
+                    chunk += ch
+                else:
+                    if chunk:
+                        lines.append(chunk)
+                    chunk = ch
+            cur = chunk
+            continue
+        test = f"{cur} {word}".strip()
+        if pdf.get_string_width(test) <= max_w:
+            cur = test
+        else:
+            if cur:
+                lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _draw_wrapped_table_row(pdf: FPDF, widths: list, values: list, aligns: list, line_h: float = 4.0, min_h: float = 6.2, fill: bool = False, on_page_break=None):
+    """Draws a multi-line bordered row with vertical centering and automatic header repeat on page breaks."""
+    wrapped_cols = [_wrap_text_to_width(pdf, val, max(4.0, w - 2.6)) for val, w in zip(values, widths)]
+    max_lines = max(len(c) for c in wrapped_cols)
+    row_h = max(min_h, max_lines * line_h + 2.0)
+
+    if pdf.get_y() + row_h > pdf.page_break_trigger:
+        pdf.add_page()
+        if on_page_break:
+            on_page_break()
+
+    x_start = pdf.l_margin
+    y_start = pdf.get_y()
+    cur_x = x_start
+
+    for w, lines, al in zip(widths, wrapped_cols, aligns):
+        pdf.rect(cur_x, y_start, w, row_h, style="DF" if fill else "D")
+        block_h = len(lines) * line_h
+        y_text = y_start + (row_h - block_h) / 2.0
+        for ln_idx, line_txt in enumerate(lines):
+            pdf.set_xy(cur_x + 1.3, y_text + ln_idx * line_h)
+            _pdf_cell(pdf, w - 2.6, line_h, line_txt, border=0, align=al, fill=False, new_line=False)
+        cur_x += w
+
+    pdf.set_xy(x_start, y_start + row_h)
 
 
 def _pdf_add_logo_header(pdf: FPDF, title_text: str, logo_bytes: bytes = None):
@@ -1450,32 +1614,55 @@ def build_customer_pdf(final_df: pd.DataFrame, meta: dict, summary: dict, defaul
 
     widths = [10, 86, 18, 14, 20, 14, 28]
     headers = ["Sr", "Material Description", "Make", "QTY", "Rate (Rs)", "Disc%", "Total (Rs)"]
-    pdf.set_fill_color(31, 78, 120)
-    pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 8)
-    for w, h in zip(widths, headers):
-        _pdf_cell(pdf, w, 7, h, border=1, align="C", fill=True)
-    pdf.ln()
+    aligns = ["C", "L", "C", "R", "R", "R", "R"]
 
-    pdf.set_text_color(0, 0, 0)
-    for cat_name, grp in final_df.groupby("main_material", sort=False):
-        pdf.set_fill_color(217, 225, 242)
+    def draw_table_header():
+        pdf.set_x(pdf.l_margin)
+        pdf.set_fill_color(31, 78, 120)
+        pdf.set_text_color(255, 255, 255)
         pdf.set_font("Helvetica", "B", 8)
-        _pdf_cell(pdf, sum(widths), 6, safe_pdf_text(cat_name), border=1, fill=True, new_line=True)
+        for w, h in zip(widths, headers):
+            _pdf_cell(pdf, w, 7, h, border=1, align="C", fill=True)
+        pdf.ln()
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "", 7.5)
+
+    draw_table_header()
+
+    for cat_name, grp in final_df.groupby("main_material", sort=False):
+        if pdf.get_y() + 12 > pdf.page_break_trigger:
+            pdf.add_page()
+            draw_table_header()
+        pdf.set_x(pdf.l_margin)
+        pdf.set_fill_color(217, 225, 242)
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "B", 8)
+        _pdf_cell(pdf, sum(widths), 6.2, safe_pdf_text(cat_name), border=1, fill=True, new_line=True)
 
         pdf.set_font("Helvetica", "", 7.5)
         for sr_no, (_, item) in enumerate(grp.iterrows(), start=1):
-            desc = safe_pdf_text(item["sub_material"])
-            if len(desc) > 72:
-                desc = desc[:69] + "..."
-            _pdf_cell(pdf, widths[0], 6, str(sr_no), border=1, align="C")
-            _pdf_cell(pdf, widths[1], 6, desc, border=1, align="L")
-            _pdf_cell(pdf, widths[2], 6, safe_pdf_text(default_make[:11]), border=1, align="C")
-            _pdf_cell(pdf, widths[3], 6, f"{item['qty']:g}", border=1, align="R")
-            _pdf_cell(pdf, widths[4], 6, f"{item['Amnt']:,.2f}", border=1, align="R")
-            _pdf_cell(pdf, widths[5], 6, f"{item['discount']:g}", border=1, align="R")
-            _pdf_cell(pdf, widths[6], 6, f"{item['Total Amnt']:,.2f}", border=1, align="R", new_line=True)
+            row_vals = [
+                str(sr_no),
+                str(item["sub_material"]),
+                str(default_make),
+                f"{item['qty']:g}",
+                f"{item['Amnt']:,.2f}",
+                f"{item['discount']:g}",
+                f"{item['Total Amnt']:,.2f}",
+            ]
+            _draw_wrapped_table_row(
+                pdf,
+                widths=widths,
+                values=row_vals,
+                aligns=aligns,
+                line_h=4.0,
+                min_h=6.2,
+                fill=False,
+                on_page_break=draw_table_header,
+            )
 
+    if pdf.get_y() + 42 > pdf.page_break_trigger:
+        pdf.add_page()
     pdf.ln(3)
     sum_rows = [
         ("Basic Material Total", f"Rs. {summary['basic_total']:,.2f}", False),
@@ -1485,6 +1672,7 @@ def build_customer_pdf(final_df: pd.DataFrame, meta: dict, summary: dict, defaul
         ("GRAND TOTAL (Inclusive of GST)", f"Rs. {summary['grand_total_incl_gst']:,.2f}", True),
     ]
     for idx_s, (lbl, val, is_bold) in enumerate(sum_rows):
+        pdf.set_x(pdf.l_margin)
         pdf.set_font("Helvetica", "B" if is_bold else "", 9)
         if idx_s == 4:
             pdf.set_fill_color(226, 239, 218)
@@ -1508,7 +1696,7 @@ def build_customer_pdf(final_df: pd.DataFrame, meta: dict, summary: dict, defaul
 
 
 # ============================================================
-# EXPORT 4 & 5: REVISION COMPARISON EXCEL & PDF (REV A vs REV B)
+# EXPORT 4 & 5: REVISION COMPARISON EXCEL & PDF (WRAPPED, NO OVERLAP)
 # ============================================================
 def build_comparison_excel(diff_df: pd.DataFrame, comp_meta: dict) -> io.BytesIO:
     wb = openpyxl.Workbook()
@@ -1635,15 +1823,21 @@ def build_comparison_pdf(diff_df: pd.DataFrame, comp_meta: dict, logo_bytes: byt
 
     widths = [18, 92, 16, 16, 24, 24, 24, 24, 39]
     headers = ["Status", "Sub Material", "Old Q", "New Q", "Old Rate", "New Rate", "Old Total", "New Total", "Delta / Notes"]
-    pdf.set_fill_color(31, 78, 120)
-    pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 7.5)
-    for w, h in zip(widths, headers):
-        _pdf_cell(pdf, w, 7, h, border=1, align="C", fill=True)
-    pdf.ln()
+    aligns = ["C", "L", "R", "R", "R", "R", "R", "R", "L"]
 
-    pdf.set_text_color(0, 0, 0)
-    pdf.set_font("Helvetica", "", 7)
+    def draw_comp_header():
+        pdf.set_x(pdf.l_margin)
+        pdf.set_fill_color(31, 78, 120)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 7.5)
+        for w, h in zip(widths, headers):
+            _pdf_cell(pdf, w, 7, h, border=1, align="C", fill=True)
+        pdf.ln()
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "", 7)
+
+    draw_comp_header()
+
     for _, r in diff_df.iterrows():
         st_val = r["Status"]
         if st_val == "Added":
@@ -1658,22 +1852,27 @@ def build_comparison_pdf(diff_df: pd.DataFrame, comp_meta: dict, logo_bytes: byt
         else:
             fill = False
 
-        desc = safe_pdf_text(r["Sub Material"])
-        if len(desc) > 60:
-            desc = desc[:57] + "..."
-        note = safe_pdf_text(f"{r['Delta (INR)']:+,.0f} | {r['Change Notes']}")
-        if len(note) > 28:
-            note = note[:25] + "..."
-
-        _pdf_cell(pdf, widths[0], 5.5, st_val, border=1, align="C", fill=fill)
-        _pdf_cell(pdf, widths[1], 5.5, desc, border=1, align="L", fill=fill)
-        _pdf_cell(pdf, widths[2], 5.5, f"{r['Old QTY']:g}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[3], 5.5, f"{r['New QTY']:g}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[4], 5.5, f"{r['Old Net Rate']:,.2f}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[5], 5.5, f"{r['New Net Rate']:,.2f}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[6], 5.5, f"{r['Old Total']:,.2f}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[7], 5.5, f"{r['New Total']:,.2f}", border=1, align="R", fill=fill)
-        _pdf_cell(pdf, widths[8], 5.5, note, border=1, align="L", fill=fill, new_line=True)
+        row_vals = [
+            st_val,
+            str(r["Sub Material"]),
+            f"{r['Old QTY']:g}",
+            f"{r['New QTY']:g}",
+            f"{r['Old Net Rate']:,.2f}",
+            f"{r['New Net Rate']:,.2f}",
+            f"{r['Old Total']:,.2f}",
+            f"{r['New Total']:,.2f}",
+            f"{r['Delta (INR)']:+,.0f} | {r['Change Notes']}",
+        ]
+        _draw_wrapped_table_row(
+            pdf,
+            widths=widths,
+            values=row_vals,
+            aligns=aligns,
+            line_h=3.8,
+            min_h=5.8,
+            fill=fill,
+            on_page_break=draw_comp_header,
+        )
 
     raw_pdf = pdf.output() if IS_FPDF2 else pdf.output(dest="S")
     pdf_bytes = raw_pdf.encode("latin-1") if isinstance(raw_pdf, str) else bytes(raw_pdf)
@@ -1683,7 +1882,7 @@ def build_comparison_pdf(diff_df: pd.DataFrame, comp_meta: dict, logo_bytes: byt
 
 
 # ============================================================
-# MAIN BOOTSTRAP & HEADER
+# MAIN BOOTSTRAP, PERSISTENT REVIEW STATE & HEADER
 # ============================================================
 bootstrap_from_cloud_once()
 
@@ -1693,13 +1892,35 @@ history_list = load_history()
 cloud_cfg = load_cloud_config()
 logo_bytes = load_logo_bytes()
 
+# Persistent dicts so filtering review cards NEVER loses any Yes/No selection
+for _skey in ("rev_decisions", "rev_selected_opt", "rev_search_all", "rev_selected_all"):
+    if _skey not in st.session_state:
+        st.session_state[_skey] = {}
+
+
+def _sync_decision(uid):
+    st.session_state["rev_decisions"][uid] = st.session_state[f"yn_{uid}"]
+
+
+def _sync_opt(uid):
+    st.session_state["rev_selected_opt"][uid] = st.session_state[f"sel_{uid}"]
+
+
+def _sync_search_all(uid):
+    st.session_state["rev_search_all"][uid] = st.session_state[f"all_{uid}"]
+
+
+def _sync_all_opt(uid):
+    st.session_state["rev_selected_all"][uid] = st.session_state[f"sel_all_{uid}"]
+
+
 cloud_badge = "☁️ Google Sheets Auto-Sync ON" if (cloud_cfg.get("enabled") and cloud_cfg.get("auto_sync")) else "💻 Local Offline Mode"
 
 st.markdown(
     f"""
     <div class="main-header">
         <h1>📊 SundryQuote Pro — Enterprise BOM Quotation System</h1>
-        <p>Alias Memory • Margin Loss Shield • Branded Logo Excel & PDF + GST • Rev-vs-Rev Comparison • {cloud_badge}</p>
+        <p>Alias Memory • Vendor-Discount Profit Engine • Zero-Overlap Branded PDF & Excel • Rev-vs-Rev Comparison • {cloud_badge}</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -1717,7 +1938,7 @@ tab_quote, tab_master, tab_alias, tab_history, tab_cloud = st.tabs(
 
 
 # ============================================================
-# TAB 1: QUOTATION GENERATOR (BOM UPLOAD OR LOADED REVISION)
+# TAB 1: QUOTATION GENERATOR
 # ============================================================
 with tab_quote:
     loaded_rev = st.session_state.get("loaded_history_quote")
@@ -1870,147 +2091,235 @@ with tab_quote:
                                     }
                                 )
 
+                        # Compute live Yes / No counts BEFORE drawing top summary headers
+                        yes_review_count = sum(
+                            1 for u in unmatched_rows
+                            if st.session_state["rev_decisions"].get(u["uid"], "No (Exclude)") == "Yes (Include)"
+                        )
+                        no_review_count = len(unmatched_rows) - yes_review_count
+                        total_going_in = len(exact_rows) + len(alias_rows) + yes_review_count
+
+                        # Row 1 KPIs: Automatic Matching Summary
                         m1, m2, m3, m4 = st.columns(4)
                         m1.metric("Active BOM Items", len(bom_combined))
                         m2.metric("✅ Exact Auto-Matched", len(exact_rows))
                         m3.metric("🧠 Alias Auto-Matched", len(alias_rows))
                         m4.metric("⚠️ Needs Review", len(unmatched_rows))
 
+                        # Row 2 KPIs: Live Review Decision Counters (updates on every Yes/No click!)
+                        if unmatched_rows:
+                            r1, r2, r3 = st.columns(3)
+                            r1.metric("🟢 Review: Yes (Included)", yes_review_count)
+                            r2.metric("🔴 Review: No (Excluded)", no_review_count)
+                            r3.metric("📦 Total Items in Quotation", total_going_in)
+
                         approved_close_rows = []
                         if unmatched_rows:
                             st.subheader("🔍 Review Unmatched BOM Items (Close-Match Approval)")
-                            b1, b2, _ = st.columns([2.1, 1.1, 1.8])
+
+                            b1, b2, b3 = st.columns([2.2, 1.1, 1.7])
                             with b1:
                                 if st.button("✅ Accept Safe High-Confidence (≥ 80% & No Size Mismatch)"):
                                     for u in unmatched_rows:
                                         if u["suggestions"] and u["suggestions"][0]["score"] >= 80.0 and not u["suggestions"][0]["num_mismatch"]:
+                                            st.session_state["rev_decisions"][u["uid"]] = "Yes (Include)"
                                             st.session_state[f"yn_{u['uid']}"] = "Yes (Include)"
+                                    st.rerun()
                             with b2:
                                 if st.button("❌ Reject All"):
                                     for u in unmatched_rows:
+                                        st.session_state["rev_decisions"][u["uid"]] = "No (Exclude)"
                                         st.session_state[f"yn_{u['uid']}"] = "No (Exclude)"
+                                    st.rerun()
+                            with b3:
+                                review_filter = st.selectbox(
+                                    "Filter Review List:",
+                                    options=["Show All", "🟢 Only Yes (Included)", "🔴 Only No (Excluded)"],
+                                    label_visibility="collapsed",
+                                )
 
                             all_master_records = master_df.to_dict(orient="records")
 
                             for i, u in enumerate(unmatched_rows, start=1):
+                                uid = u["uid"]
                                 top_sugg = u["suggestions"]
-                                with st.container(border=True):
-                                    c_top_l, c_top_r = st.columns([3.7, 1.3])
-                                    with c_top_l:
-                                        st.markdown(f'<div class="bom-name-box">{i}. BOM Item: {u["bom_sub"]}</div>', unsafe_allow_html=True)
-                                        st.caption(f"Category: **{u['bom_main']}**  •  QTY: **{u['qty']:g}**  •  Source: `{u['source']}`")
-                                    with c_top_r:
-                                        decision = st.radio(
-                                            "Decision",
-                                            options=["No (Exclude)", "Yes (Include)"],
-                                            key=f"yn_{u['uid']}",
-                                            label_visibility="collapsed",
+                                saved_dec = st.session_state["rev_decisions"].get(uid, "No (Exclude)")
+                                saved_search_all = st.session_state["rev_search_all"].get(uid, False)
+                                saved_opt = st.session_state["rev_selected_opt"].get(uid, 0)
+                                saved_all_opt = st.session_state["rev_selected_all"].get(uid, 0)
+
+                                is_yes = saved_dec == "Yes (Include)"
+
+                                # Determine whether to display this card under current filter
+                                show_card = (
+                                    review_filter == "Show All"
+                                    or (review_filter.startswith("🟢") and is_yes)
+                                    or (review_filter.startswith("🔴") and not is_yes)
+                                )
+
+                                if show_card:
+                                    # Sync widget keys cleanly before drawing
+                                    st.session_state[f"yn_{uid}"] = saved_dec
+                                    st.session_state[f"all_{uid}"] = saved_search_all
+                                    st.session_state[f"sel_{uid}"] = min(saved_opt, max(0, len(top_sugg) - 1))
+                                    st.session_state[f"sel_all_{uid}"] = min(saved_all_opt, max(0, len(all_master_records) - 1))
+
+                                    card_cls = "bom-card-yes" if is_yes else "bom-card-no"
+                                    pill_html = (
+                                        '<span class="pill-yes">✅ INCLUDED IN QUOTATION</span>'
+                                        if is_yes
+                                        else '<span class="pill-no">❌ EXCLUDED FROM QUOTATION</span>'
+                                    )
+                                    master_box_cls = "master-name-box-yes" if is_yes else "master-name-box-no"
+
+                                    with st.container(border=True):
+                                        c_top_l, c_top_r = st.columns([3.6, 1.4])
+                                        with c_top_l:
+                                            st.markdown(
+                                                f'<div class="{card_cls}">'
+                                                f'{pill_html}'
+                                                f'<div class="bom-title-text">{i}. BOM Item: {u["bom_sub"]}</div>'
+                                                f'<div class="bom-meta-text">Category: <b>{u["bom_main"]}</b> &nbsp;•&nbsp; QTY: <b>{u["qty"]:g}</b> &nbsp;•&nbsp; Source: <code>{u["source"]}</code></div>'
+                                                f'</div>',
+                                                unsafe_allow_html=True,
+                                            )
+                                        with c_top_r:
+                                            decision = st.radio(
+                                                "Decision",
+                                                options=["No (Exclude)", "Yes (Include)"],
+                                                key=f"yn_{uid}",
+                                                on_change=_sync_decision,
+                                                args=(uid,),
+                                                label_visibility="collapsed",
+                                            )
+
+                                        search_all = st.checkbox(
+                                            "Search all Mastersheet items instead of Top 5",
+                                            key=f"all_{uid}",
+                                            on_change=_sync_search_all,
+                                            args=(uid,),
                                         )
 
-                                    search_all = st.checkbox("Search all Mastersheet items instead of Top 5", key=f"all_{u['uid']}")
+                                        if search_all:
+                                            full_labels = [
+                                                f"{r['sub_material']}  [Group: {r['main_material']} | ₹{r['purchase_price']:,.2f} | Disc {r['discount']:g}%]"
+                                                for r in all_master_records
+                                            ]
+                                            chosen_idx = st.selectbox(
+                                                "Select from full Mastersheet:",
+                                                options=range(len(full_labels)),
+                                                format_func=lambda x, lbls=full_labels: lbls[x],
+                                                key=f"sel_all_{uid}",
+                                                on_change=_sync_all_opt,
+                                                args=(uid,),
+                                            )
+                                            rec = all_master_records[chosen_idx]
+                                            bom_nums = extract_numbers(u["bom_sub"])
+                                            m_nums = extract_numbers(rec["sub_material"])
+                                            chosen_match = {
+                                                "main_material": rec["main_material"],
+                                                "sub_material": rec["sub_material"],
+                                                "purchase_price": float(rec["purchase_price"]),
+                                                "discount": float(rec["discount"]),
+                                                "score": 100.0,
+                                                "num_mismatch": bom_nums != m_nums,
+                                                "bom_only_nums": sorted(bom_nums - m_nums),
+                                                "master_only_nums": sorted(m_nums - bom_nums),
+                                            }
+                                        else:
+                                            option_labels = [
+                                                f"[{s['score']}%{' ⚠️ SIZE DIFF' if s['num_mismatch'] else ''}] {s['sub_material']}  (₹{s['purchase_price']:,.2f} | Disc {s['discount']:g}%)"
+                                                for s in top_sugg
+                                            ]
+                                            selected_opt = st.selectbox(
+                                                "Suggested Close Match:",
+                                                options=range(len(option_labels)),
+                                                format_func=lambda x, lbls=option_labels: lbls[x],
+                                                key=f"sel_{uid}",
+                                                on_change=_sync_opt,
+                                                args=(uid,),
+                                            )
+                                            chosen_match = top_sugg[selected_opt]
 
-                                    if search_all:
-                                        full_labels = [
-                                            f"{r['sub_material']}  [Group: {r['main_material']} | ₹{r['purchase_price']:,.2f} | Disc {r['discount']:g}%]"
-                                            for r in all_master_records
-                                        ]
-                                        chosen_idx = st.selectbox(
-                                            "Select from full Mastersheet:",
-                                            options=range(len(full_labels)),
-                                            format_func=lambda x, lbls=full_labels: lbls[x],
-                                            key=f"sel_all_{u['uid']}",
+                                        st.markdown(
+                                            f'<div class="{master_box_cls}">'
+                                            f'<b>Selected Mastersheet Item ({chosen_match["score"]}% match):</b><br>'
+                                            f'{chosen_match["sub_material"]}<br>'
+                                            f'<span style="font-size:0.85rem;opacity:0.88;">'
+                                            f'Group: <b>{chosen_match["main_material"]}</b> &nbsp;|&nbsp; '
+                                            f'Purchase List: <b>₹{chosen_match["purchase_price"]:,.2f}</b> &nbsp;|&nbsp; '
+                                            f'Discount: <b>{chosen_match["discount"]:g}%</b></span>'
+                                            f'</div>',
+                                            unsafe_allow_html=True,
                                         )
-                                        rec = all_master_records[chosen_idx]
-                                        bom_nums = extract_numbers(u["bom_sub"])
-                                        m_nums = extract_numbers(rec["sub_material"])
+
+                                        if chosen_match["num_mismatch"]:
+                                            b_diff = ", ".join(chosen_match["bom_only_nums"]) or "None"
+                                            m_diff = ", ".join(chosen_match["master_only_nums"]) or "None"
+                                            st.markdown(
+                                                f'<div class="warn-badge">⚠️ Size / Number Mismatch — BOM has [{b_diff}] vs Mastersheet has [{m_diff}]</div>',
+                                                unsafe_allow_html=True,
+                                            )
+                                        else:
+                                            st.markdown('<div class="safe-badge">✅ All numbers & sizes match</div>', unsafe_allow_html=True)
+
+                                        with st.expander("➕ Not in Mastersheet? Add this exact BOM item to Mastersheet"):
+                                            ac1, ac2, ac3, ac4 = st.columns([2, 1, 1, 1.2])
+                                            with ac1:
+                                                add_main = st.text_input("Main Material", value=u["bom_main"], key=f"am_{uid}")
+                                            with ac2:
+                                                add_price = st.number_input("Purchase ₹", min_value=0.0, value=0.0, step=1.0, key=f"ap_{uid}")
+                                            with ac3:
+                                                add_disc = st.number_input("Discount %", min_value=0.0, max_value=100.0, value=0.0, step=1.0, key=f"ad_{uid}")
+                                            with ac4:
+                                                st.write("")
+                                                if st.button("Save to Master", key=f"ab_{uid}"):
+                                                    new_row = pd.DataFrame(
+                                                        [{"main_material": add_main.strip() or "GENERAL", "sub_material": u["bom_sub"], "purchase_price": float(add_price), "discount": float(add_disc)}]
+                                                    )
+                                                    save_mastersheet(pd.concat([master_df, new_row], ignore_index=True))
+                                                    st.success("Added! Auto-matching now...")
+                                                    st.rerun()
+                                else:
+                                    # Hidden by display filter — still resolve from persistent state!
+                                    decision = saved_dec
+                                    if saved_search_all and all_master_records:
+                                        rec = all_master_records[min(saved_all_opt, len(all_master_records) - 1)]
                                         chosen_match = {
                                             "main_material": rec["main_material"],
                                             "sub_material": rec["sub_material"],
                                             "purchase_price": float(rec["purchase_price"]),
                                             "discount": float(rec["discount"]),
                                             "score": 100.0,
-                                            "num_mismatch": bom_nums != m_nums,
-                                            "bom_only_nums": sorted(bom_nums - m_nums),
-                                            "master_only_nums": sorted(m_nums - bom_nums),
                                         }
                                     else:
-                                        option_labels = [
-                                            f"[{s['score']}%{' ⚠️ SIZE DIFF' if s['num_mismatch'] else ''}] {s['sub_material']}  (₹{s['purchase_price']:,.2f} | Disc {s['discount']:g}%)"
-                                            for s in top_sugg
-                                        ]
-                                        selected_opt = st.selectbox(
-                                            "Suggested Close Match:",
-                                            options=range(len(option_labels)),
-                                            format_func=lambda x, lbls=option_labels: lbls[x],
-                                            key=f"sel_{u['uid']}",
-                                        )
-                                        chosen_match = top_sugg[selected_opt]
+                                        chosen_match = top_sugg[min(saved_opt, len(top_sugg) - 1)]
 
-                                    st.markdown(
-                                        f'<div class="master-name-box">'
-                                        f'<b>Selected Mastersheet Item ({chosen_match["score"]}% match):</b><br>'
-                                        f'{chosen_match["sub_material"]}<br>'
-                                        f'<span style="font-size:0.85rem;color:#4A5568;">'
-                                        f'Group: <b>{chosen_match["main_material"]}</b> &nbsp;|&nbsp; '
-                                        f'Purchase: <b>₹{chosen_match["purchase_price"]:,.2f}</b> &nbsp;|&nbsp; '
-                                        f'Discount: <b>{chosen_match["discount"]:g}%</b></span>'
-                                        f'</div>',
-                                        unsafe_allow_html=True,
+                                if decision == "Yes (Include)":
+                                    approved_close_rows.append(
+                                        {
+                                            "bom_main": u["bom_main"],
+                                            "bom_sub": u["bom_sub"],
+                                            "main_material": chosen_match["main_material"],
+                                            "sub_material": chosen_match["sub_material"],
+                                            "qty": u["qty"],
+                                            "purchase_price": chosen_match["purchase_price"],
+                                            "discount": chosen_match["discount"],
+                                            "match_status": f"User Approved Close Match ({chosen_match['score']}%)",
+                                            "source": u["source"],
+                                        }
                                     )
-
-                                    if chosen_match["num_mismatch"]:
-                                        b_diff = ", ".join(chosen_match["bom_only_nums"]) or "None"
-                                        m_diff = ", ".join(chosen_match["master_only_nums"]) or "None"
-                                        st.markdown(
-                                            f'<div class="warn-badge">⚠️ Size / Number Mismatch — BOM has [{b_diff}] vs Mastersheet has [{m_diff}]</div>',
-                                            unsafe_allow_html=True,
-                                        )
-                                    else:
-                                        st.markdown('<div class="safe-badge">✅ All numbers & sizes match</div>', unsafe_allow_html=True)
-
-                                    with st.expander("➕ Not in Mastersheet? Add this exact BOM item to Mastersheet"):
-                                        ac1, ac2, ac3, ac4 = st.columns([2, 1, 1, 1.2])
-                                        with ac1:
-                                            add_main = st.text_input("Main Material", value=u["bom_main"], key=f"am_{u['uid']}")
-                                        with ac2:
-                                            add_price = st.number_input("Purchase ₹", min_value=0.0, value=0.0, step=1.0, key=f"ap_{u['uid']}")
-                                        with ac3:
-                                            add_disc = st.number_input("Discount %", min_value=0.0, max_value=100.0, value=0.0, step=1.0, key=f"ad_{u['uid']}")
-                                        with ac4:
-                                            st.write("")
-                                            if st.button("Save to Master", key=f"ab_{u['uid']}"):
-                                                new_row = pd.DataFrame(
-                                                    [{"main_material": add_main.strip() or "GENERAL", "sub_material": u["bom_sub"], "purchase_price": float(add_price), "discount": float(add_disc)}]
-                                                )
-                                                save_mastersheet(pd.concat([master_df, new_row], ignore_index=True))
-                                                st.success("Added! Auto-matching now...")
-                                                st.rerun()
-
-                                    if decision == "Yes (Include)":
-                                        approved_close_rows.append(
-                                            {
-                                                "bom_main": u["bom_main"],
-                                                "bom_sub": u["bom_sub"],
-                                                "main_material": chosen_match["main_material"],
-                                                "sub_material": chosen_match["sub_material"],
-                                                "qty": u["qty"],
-                                                "purchase_price": chosen_match["purchase_price"],
-                                                "discount": chosen_match["discount"],
-                                                "match_status": f"User Approved Close Match ({chosen_match['score']}%)",
-                                                "source": u["source"],
-                                            }
-                                        )
-                                    else:
-                                        excluded_rows.append(
-                                            {
-                                                "BOM Main Material": u["bom_main"],
-                                                "BOM Sub Material": u["bom_sub"],
-                                                "QTY": u["qty"],
-                                                "Source": u["source"],
-                                                "Matched Mastersheet Item": top_sugg[0]["sub_material"] if top_sugg else "",
-                                                "Status": "Excluded by User",
-                                            }
-                                        )
+                                else:
+                                    excluded_rows.append(
+                                        {
+                                            "BOM Main Material": u["bom_main"],
+                                            "BOM Sub Material": u["bom_sub"],
+                                            "QTY": u["qty"],
+                                            "Source": u["source"],
+                                            "Matched Mastersheet Item": top_sugg[0]["sub_material"] if top_sugg else "",
+                                            "Status": "Excluded by User",
+                                        }
+                                    )
 
                             if approved_close_rows:
                                 if st.button(f"🧠 Remember {len(approved_close_rows)} Approved Match(es) Forever in Alias Memory", type="secondary"):
@@ -2021,13 +2330,12 @@ with tab_quote:
                         all_included = exact_rows + alias_rows + approved_close_rows
 
         # ============================================================
-        # COMMERCIAL SETTINGS, LOGO UPLOAD, MARGIN ALERTS & EXPORTS
+        # COMMERCIAL SETTINGS, LOGO UPLOAD, MARGIN BREAKDOWN & EXPORTS
         # ============================================================
         if all_included:
             st.divider()
             st.subheader("🏢 Commercial Cover Details, Company Logo & Pricing")
 
-            # Company Logo Uploader Bar
             with st.expander("🖼️ Company Logo Branding (Embedded on Customer Excel Cover Sheet & PDF)", expanded=(logo_bytes is None)):
                 lc1, lc2, lc3 = st.columns([2.2, 1.5, 1.0])
                 with lc1:
@@ -2048,7 +2356,7 @@ with tab_quote:
 
             c_m1, c_m2, c_m3, c_m4 = st.columns([1.4, 1.2, 0.8, 1.0])
             with c_m1:
-                company_name = st.text_input("Your Company Name", value=(loaded_rev.get("company_name") if loaded_rev else "Your Company Name Pvt. Ltd."))
+                company_name = st.text_input("Your Company Name", value=(loaded_rev.get("company_name") if loaded_rev else "Aryavarta Automation"))
             with c_m2:
                 annexure_no = st.text_input("Annexure / Job Number", value=(auto_meta["job_no"] or "6500389"))
             with c_m3:
@@ -2091,7 +2399,7 @@ with tab_quote:
                 )
 
             st.subheader("📑 Editable Quotation & Live Profit / Loss Analysis")
-            st.caption("Edit **QTY**, **Purchase ₹**, or **Discount %** below. Margin alerts recalculate instantly.")
+            st.caption("Edit **QTY**, **Purchase List ₹**, or **Vendor/Customer Discount %** below. Net vendor purchase cost & profit recalculate instantly.")
 
             edited_items = st.data_editor(
                 base_df[["main_material", "sub_material", "qty", "purchase_price", "discount"]],
@@ -2102,7 +2410,7 @@ with tab_quote:
                     "main_material": st.column_config.TextColumn("Main Material"),
                     "sub_material": st.column_config.TextColumn("Sub Material", width="large"),
                     "qty": st.column_config.NumberColumn("QTY", min_value=0.0, format="%.2f"),
-                    "purchase_price": st.column_config.NumberColumn("Purchase ₹", min_value=0.0, format="%.2f"),
+                    "purchase_price": st.column_config.NumberColumn("Purchase List ₹", min_value=0.0, format="%.2f"),
                     "discount": st.column_config.NumberColumn("Discount %", min_value=0.0, max_value=100.0, format="%.2f"),
                 },
                 key="quote_rate_editor",
@@ -2112,9 +2420,8 @@ with tab_quote:
 
             if summary["loss_item_count"] > 0:
                 st.error(
-                    f"🚨 **NEGATIVE MARGIN ALERT:** **{summary['loss_item_count']} item(s)** are selling **BELOW Purchase Cost** "
-                    f"(combined loss on those items: **₹{summary['loss_total_amount']:,.2f}**). "
-                    f"Check the red rows below or adjust Discount / Profit %."
+                    f"🚨 **NEGATIVE MARGIN ALERT:** **{summary['loss_item_count']} item(s)** are selling below actual discounted purchase cost "
+                    f"(combined loss: **₹{summary['loss_total_amount']:,.2f}**)."
                 )
 
             if summary["zero_rate_count"] > 0:
@@ -2123,13 +2430,41 @@ with tab_quote:
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("Basic Material Total", f"₹ {summary['basic_total']:,.2f}")
             k2.metric(f"Grand Total (Incl. {gst_pct:g}% GST)", f"₹ {summary['grand_total_incl_gst']:,.2f}")
-            k3.metric("Total Purchase Cost", f"₹ {summary['total_purchase']:,.2f}")
-            k4.metric("Net Profit / (Loss)", f"₹ {summary['net_profit_total']:,.2f}", delta=f"{summary['overall_margin_pct']:.1f}% margin")
-            k5.metric("Loss-Making Items", summary["loss_item_count"])
+            k3.metric("Net Purchase Cost (After Disc)", f"₹ {summary['total_purchase']:,.2f}")
+            k4.metric("True Net Profit", f"₹ {summary['net_profit_total']:,.2f}", delta=f"{summary['overall_margin_pct']:.1f}% margin")
+            k5.metric("Items with ₹0 Price", summary["zero_rate_count"])
 
             with st.expander("🔎 View Full Profit/Loss Margin Breakdown per Item", expanded=(summary["loss_item_count"] > 0)):
-                view_cols = ["Loss Alert", "main_material", "sub_material", "qty", "purchase_price", "Amnt", "discount", "Net Unit Rate", "Total Amnt", "Net Profit", "Margin %"]
-                st.dataframe(calc_df[view_cols], width="stretch", hide_index=True)
+                view_cols = [
+                    "Loss Alert",
+                    "main_material",
+                    "sub_material",
+                    "qty",
+                    "purchase_price",
+                    "discount",
+                    "Net Purchase Unit",
+                    "Total Purchase",
+                    "Amnt",
+                    "Net Unit Rate",
+                    "Total Amnt",
+                    "Net Profit",
+                    "Margin %",
+                ]
+                st.dataframe(
+                    calc_df[view_cols].rename(
+                        columns={
+                            "purchase_price": "Vendor List ₹",
+                            "discount": "Discount %",
+                            "Net Purchase Unit": "Actual Vendor Unit ₹",
+                            "Total Purchase": "Actual Vendor Total ₹",
+                            "Amnt": "Quoted List ₹",
+                            "Net Unit Rate": "Cust Net Unit ₹",
+                            "Total Amnt": "Cust Total Amnt ₹",
+                        }
+                    ),
+                    width="stretch",
+                    hide_index=True,
+                )
 
             act1, act2 = st.columns(2)
             with act1:
@@ -2262,7 +2597,7 @@ with tab_master:
                 column_config={
                     "main_material": st.column_config.TextColumn("Main Material", required=True),
                     "sub_material": st.column_config.TextColumn("Sub Material", required=True, width="large"),
-                    "purchase_price": st.column_config.NumberColumn("Purchase Price", min_value=0.0, format="%.2f"),
+                    "purchase_price": st.column_config.NumberColumn("Purchase List Price", min_value=0.0, format="%.2f"),
                     "discount": st.column_config.NumberColumn("Discount (%)", min_value=0.0, max_value=100.0, format="%.2f"),
                 },
             )
@@ -2282,7 +2617,7 @@ with tab_master:
             new_sub = st.text_input("Sub Material Description *")
             c3, c4 = st.columns(2)
             with c3:
-                new_price = st.number_input("Purchase Price", min_value=0.0, value=0.0, step=1.0)
+                new_price = st.number_input("Purchase List Price", min_value=0.0, value=0.0, step=1.0)
             with c4:
                 new_disc = st.number_input("Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
             if st.form_submit_button("➕ Add to Mastersheet", type="primary"):
@@ -2372,7 +2707,6 @@ with tab_history:
     else:
         sub_hist, sub_comp = st.tabs(["📂 Saved Revisions", "⚖️ Compare Two Revisions (Rev A vs Rev B)"])
 
-        # --- SUB-TAB A: SAVED REVISIONS ---
         with sub_hist:
             h_search = st.text_input("🔎 Filter by Annexure/Job No, Customer, or Project:")
             filtered_hist = [
@@ -2458,7 +2792,6 @@ with tab_history:
                         st.success("Deleted snapshot.")
                         st.rerun()
 
-        # --- SUB-TAB B: SIDE-BY-SIDE REVISION COMPARISON ---
         with sub_comp:
             if len(history_list) < 2:
                 st.info("Save at least **2 quotations / revisions** (e.g., `Rev 0` and `Rev 1`) in History to compare them side-by-side.")
