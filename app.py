@@ -5,6 +5,7 @@ import re
 import tempfile
 from datetime import datetime
 from difflib import SequenceMatcher
+from urllib.parse import quote
 
 import openpyxl
 import pandas as pd
@@ -609,7 +610,12 @@ def extract_qty(val) -> float:
     if not s or s.upper() in ("NA", "N/A", "-", "--", "NIL", "NONE", "NULL", "#ERROR!", "#REF!", "#VALUE!"):
         return 0.0
     m = re.search(r"(\d+(?:\.\d+)?)", s.replace(",", ""))
-    return float(m.group(1)) if m else 0.0
+    if m:
+        return float(m.group(1))
+    # Treat unit-only quantities like "Lot", "Set", "Lump Sum" as 1
+    if re.search(r"\b(LOT|SET|LUMP\s*SUM|LS)\b", s, re.IGNORECASE):
+        return 1.0
+    return 0.0
 
 
 def parse_bom_dataframe(df_raw: pd.DataFrame, source_label: str = "", row_numbers=None):
@@ -627,10 +633,12 @@ def parse_bom_dataframe(df_raw: pd.DataFrame, source_label: str = "", row_number
     for idx, row in df_raw.iterrows():
         vals = [str(v).strip().lower() for v in row.tolist()]
         desc_col = next(
-            (i for i, v in enumerate(vals) if any(k in v for k in ["description", "sub_material", "sub material", "item name", "particular", "material name"])),
+            (i for i, v in enumerate(vals) if any(k in v for k in ["description", "sub_material", "sub material", "item name", "particular", "material name", "component"])),
             None,
         )
-        qty_col = next(
+        # Prefer "Total Qty" if both "Qty" and "Total Qty" columns exist
+        total_qty_col = next((i for i, v in enumerate(vals) if "total" in v and any(k in v for k in ["qty", "quantity"])), None)
+        qty_col = total_qty_col if total_qty_col is not None else next(
             (i for i, v in enumerate(vals) if any(k in v for k in ["qty", "quantity", "nos", "count"])),
             None,
         )
@@ -641,7 +649,8 @@ def parse_bom_dataframe(df_raw: pd.DataFrame, source_label: str = "", row_number
                 (i for i, v in enumerate(vals) if any(k in v for k in ["main_material", "main material", "category", "group", "head"])),
                 None,
             )
-            col_map = {"sr": sr_col, "desc": desc_col, "qty": qty_col, "main": main_col}
+            fallback_qty_col = next((i for i, v in enumerate(vals) if i != qty_col and any(k in v for k in ["qty", "quantity"])), None)
+            col_map = {"sr": sr_col, "desc": desc_col, "qty": qty_col, "qty_fallback": fallback_qty_col, "main": main_col}
             break
 
     if header_idx is None:
@@ -674,6 +683,10 @@ def parse_bom_dataframe(df_raw: pd.DataFrame, source_label: str = "", row_number
         sr_val = "" if col_map["sr"] >= len(row) or pd.isna(row.iloc[col_map["sr"]]) else str(row.iloc[col_map["sr"]]).strip()
         desc_val = "" if col_map["desc"] >= len(row) or pd.isna(row.iloc[col_map["desc"]]) else str(row.iloc[col_map["desc"]]).strip()
         qty_raw = row.iloc[col_map["qty"]] if col_map["qty"] < len(row) else None
+        if (pd.isna(qty_raw) or str(qty_raw).strip() == "") and col_map["qty_fallback"] is not None:
+            qty_raw = row.iloc[col_map["qty_fallback"]]
+
+        qty_is_blank = pd.isna(qty_raw) or str(qty_raw).strip() == ""
 
         if desc_val.upper() in ("TOTAL", "GRAND TOTAL") or sr_val.upper() in ("TOTAL", "GRAND TOTAL"):
             continue
@@ -687,16 +700,51 @@ def parse_bom_dataframe(df_raw: pd.DataFrame, source_label: str = "", row_number
             if desc_val:
                 items.append({"main_material": current_main, "sub_material": desc_val, "qty": extract_qty(qty_raw), "source": row_source})
         else:
-            if sr_val and not sr_val.replace(".", "").isdigit() and not desc_val:
+            sr_is_numeric = bool(re.match(r"^\d+(?:\.\d+)?$", sr_val))
+            # 1) Category placed in Sr.No column with empty Description
+            if sr_val and not sr_is_numeric and not desc_val:
                 current_main = sr_val
                 continue
-            if not sr_val and desc_val and (pd.isna(qty_raw) or str(qty_raw).strip() == ""):
+            # 2) Lettered section header (e.g., Sr="A", Desc="CABLE GLANDS...", Qty blank)
+            if sr_val and not sr_is_numeric and desc_val and qty_is_blank:
+                current_main = desc_val
+                continue
+            # 3) Category placed in Description with blank Sr.No and blank Qty
+            if not sr_val and desc_val and qty_is_blank:
                 current_main = desc_val
                 continue
             if desc_val:
                 items.append({"main_material": current_main, "sub_material": desc_val, "qty": extract_qty(qty_raw), "source": row_source})
 
     return pd.DataFrame(items), meta
+
+
+def filter_bom_sources(all_sources: dict, only_bom_named: bool = True) -> dict:
+    """
+    Case-insensitive 'bom' detector:
+      - If a multi-sheet file has >=1 tab containing 'bom', keeps ONLY those tabs (skips Quotation/Front Page/etc.).
+      - Otherwise keeps sheets if the file name itself contains 'bom' (e.g. 'BOM - EA Aryavarta.xlsx → Sundry items').
+    """
+    if not only_bom_named:
+        return all_sources
+    by_file = {}
+    for label, val in all_sources.items():
+        fname = label.split(" → ")[0]
+        by_file.setdefault(fname, []).append((label, val))
+
+    filtered = {}
+    for fname, entries in by_file.items():
+        tab_bom = [
+            (lbl, v) for lbl, v in entries
+            if " → " in lbl and "bom" in lbl.split(" → ", 1)[1].lower()
+        ]
+        if tab_bom:
+            for lbl, v in tab_bom:
+                filtered[lbl] = v
+        elif "bom" in fname.lower():
+            for lbl, v in entries:
+                filtered[lbl] = v
+    return filtered
 
 
 def read_excel_visible_only(raw_bytes: bytes, fname: str, ignore_hidden: bool = True):
@@ -1882,6 +1930,163 @@ def build_comparison_pdf(diff_df: pd.DataFrame, comp_meta: dict, logo_bytes: byt
 
 
 # ============================================================
+# MANAGER LOCK, SHARE SUMMARY & ANALYTICS HELPERS
+# ============================================================
+def get_admin_pin() -> str:
+    try:
+        if "admin_pin" in st.secrets:
+            return str(st.secrets["admin_pin"]).strip()
+    except Exception:
+        pass
+    return "1234"  # Set admin_pin = "YOUR_PIN" in Streamlit Cloud Secrets to change
+
+
+def render_manager_sidebar() -> bool:
+    if "is_manager" not in st.session_state:
+        st.session_state["is_manager"] = False
+    if "approver_name" not in st.session_state:
+        st.session_state["approver_name"] = ""
+
+    with st.sidebar:
+        st.markdown("### 🔐 Access & Manager Lock")
+        if st.session_state["is_manager"]:
+            st.success(f"🔓 **Manager Mode Unlocked**\n\nSigned in as: `{st.session_state['approver_name'] or 'Manager'}`")
+            if st.button("🔒 Lock Costing & Admin", width="stretch"):
+                st.session_state["is_manager"] = False
+                st.rerun()
+        else:
+            st.warning("🔒 **Sales / Estimation Mode**\n\nPurchase rates, Profit %, Internal Excel, Mastersheet edits & Cloud Sync are protected.")
+            mgr_name = st.text_input("Approver / Manager Name", placeholder="e.g. Sumit Sir / Pankaj Sir", key="mgr_name_in")
+            pin_in = st.text_input("Manager PIN", type="password", key="mgr_pin_in")
+            if st.button("🔓 Unlock Manager Mode", type="primary", width="stretch"):
+                if pin_in.strip() == get_admin_pin():
+                    st.session_state["is_manager"] = True
+                    st.session_state["approver_name"] = mgr_name.strip() or "Manager"
+                    st.rerun()
+                else:
+                    st.error("❌ Incorrect PIN.")
+    return bool(st.session_state["is_manager"])
+
+
+def build_share_summary_text(meta: dict, summary: dict, item_count: int) -> str:
+    ref = f"QTN-{meta['annexure_no']}-Rev{meta['revision']}"
+    lines = [
+        f"Dear {meta.get('customer') or 'Sir/Madam'},",
+        "",
+        f"Please find below the commercial quotation summary from *{meta.get('company_name', 'Our Company')}*:",
+        "",
+        f"*Quotation Ref:* {ref}",
+        f"*Date:* {meta.get('quote_date', '')}",
+        f"*Project:* {meta.get('project') or '-'}",
+        f"*Total Sundry Items:* {item_count}",
+        f"*Basic Material Total:* Rs. {summary['basic_total']:,.2f}",
+    ]
+    if summary["pf_pct"] > 0:
+        lines.append(f"*Packing & Forwarding ({summary['pf_pct']:g}%):* Rs. {summary['pf_amount']:,.2f}")
+    lines.extend(
+        [
+            f"*GST ({summary['gst_pct']:g}%):* Rs. {summary['gst_amount']:,.2f}",
+            f"*Grand Total (Incl. GST):* Rs. {summary['grand_total_incl_gst']:,.2f}",
+            "",
+            "The detailed PDF/Excel quotation is attached for your review and approval.",
+            "",
+            "Regards,",
+            meta.get("company_name", "Sales & Estimation Team"),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_analytics_dashboard(history_list: list, is_manager: bool):
+    st.subheader("📈 BOM vs. Quotation Analytics Dashboard")
+    if not history_list:
+        st.info("Save at least one quotation in **History** to see category spend, customer pipeline, top items, and margin trends.")
+        return
+
+    hist_rows, item_rows = [], []
+    for h in history_list:
+        items_df = pd.DataFrame(h.get("items", []))
+        if items_df.empty:
+            continue
+        calc_h, sum_h = compute_commercials(
+            items_df,
+            float(h.get("profit_pct", 12.0)),
+            float(h.get("pf_pct", 0.0)),
+            float(h.get("gst_pct", 18.0)),
+        )
+        hist_rows.append(
+            {
+                "Quote": f"{h.get('annexure_no', '')}-R{h.get('revision', 0)}",
+                "Date": h.get("created_at", "")[:10],
+                "Customer": h.get("customer") or "Unspecified",
+                "Items": len(calc_h),
+                "Basic Total": sum_h["basic_total"],
+                "Grand Total (Incl. GST)": sum_h["grand_total_incl_gst"],
+                "Net Purchase": sum_h["total_purchase"],
+                "Net Profit": sum_h["net_profit_total"],
+                "Approved": "✅ Approved" if h.get("manager_approved") else "⏳ Pending",
+                "Approved By": h.get("approved_by", "-"),
+            }
+        )
+        for _, r in calc_h.iterrows():
+            item_rows.append(
+                {
+                    "Main Material": r["main_material"],
+                    "Sub Material": r["sub_material"],
+                    "QTY": float(r["qty"]),
+                    "Quoted Value": float(r["Total Amnt"]),
+                    "Net Profit": float(r["Net Profit"]),
+                }
+            )
+
+    if not hist_rows:
+        st.warning("Saved quotations have no line items to analyze.")
+        return
+
+    df_h = pd.DataFrame(hist_rows)
+    df_i = pd.DataFrame(item_rows)
+
+    a1, a2, a3, a4 = st.columns(4)
+    a1.metric("Saved Quotations", len(df_h))
+    a2.metric("Total Pipeline (Incl. GST)", f"₹ {df_h['Grand Total (Incl. GST)'].sum():,.2f}")
+    if is_manager:
+        a3.metric("Total Est. Net Profit", f"₹ {df_h['Net Profit'].sum():,.2f}")
+        avg_m = (df_h["Net Profit"].sum() / df_h["Net Purchase"].sum() * 100.0) if df_h["Net Purchase"].sum() > 0 else 0.0
+        a4.metric("Weighted Avg Margin", f"{avg_m:.1f}%")
+    else:
+        a3.metric("Total Est. Net Profit", "🔒 Manager Only")
+        a4.metric("Approved Quotes", int((df_h["Approved"] == "✅ Approved").sum()))
+
+    ch1, ch2 = st.columns(2)
+    with ch1:
+        st.markdown("#### 🧱 Category-Wise Quoted Value (Main Material)")
+        st.bar_chart(df_i.groupby("Main Material")["Quoted Value"].sum().sort_values(ascending=False))
+    with ch2:
+        st.markdown("#### 🏢 Customer-Wise Quotation Pipeline (Incl. GST)")
+        st.bar_chart(df_h.groupby("Customer")["Grand Total (Incl. GST)"].sum().sort_values(ascending=False))
+
+    st.markdown("#### 🏆 Top 10 Most Quoted Sub-Materials (by Value)")
+    top_items = (
+        df_i.groupby("Sub Material", as_index=False)
+        .agg(
+            Times_Quoted=("QTY", "count"),
+            Total_QTY=("QTY", "sum"),
+            Total_Value=("Quoted Value", "sum"),
+            Total_Profit=("Net Profit", "sum"),
+        )
+        .sort_values("Total_Value", ascending=False)
+        .head(10)
+    )
+    if not is_manager:
+        top_items = top_items.drop(columns=["Total_Profit"])
+    st.dataframe(top_items, width="stretch", hide_index=True)
+
+    st.markdown("#### 📅 Quotation Value & Cost Trend")
+    trend_cols = ["Basic Total", "Net Purchase", "Net Profit"] if is_manager else ["Basic Total", "Grand Total (Incl. GST)"]
+    st.line_chart(df_h.iloc[::-1].set_index("Quote")[trend_cols])
+
+
+# ============================================================
 # MAIN BOOTSTRAP, PERSISTENT REVIEW STATE & HEADER
 # ============================================================
 bootstrap_from_cloud_once()
@@ -1891,6 +2096,7 @@ alias_df = load_aliases()
 history_list = load_history()
 cloud_cfg = load_cloud_config()
 logo_bytes = load_logo_bytes()
+is_manager = render_manager_sidebar()
 
 # Persistent dicts so filtering review cards NEVER loses any Yes/No selection
 for _skey in ("rev_decisions", "rev_selected_opt", "rev_search_all", "rev_selected_all"):
@@ -1926,12 +2132,13 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_quote, tab_master, tab_alias, tab_history, tab_cloud = st.tabs(
+tab_quote, tab_master, tab_alias, tab_history, tab_analytics, tab_cloud = st.tabs(
     [
         "🚀 Generate Quotation",
         f"🗄️ Mastersheet ({len(master_df)})",
         f"🧠 Alias Memory ({len(alias_df)})",
         f"📜 History & Compare ({len(history_list)})",
+        "📈 Analytics",
         "☁️ Cloud Sync & Secrets",
     ]
 )
@@ -1978,6 +2185,7 @@ with tab_quote:
             with col_right:
                 ignore_hidden = st.checkbox("Ignore hidden Excel rows & sheets", value=True)
                 use_alias_memory = st.checkbox("Use Auto-Learning Alias Memory", value=True)
+                only_bom_named = st.checkbox("Only detect sheets/files with 'BOM' in name", value=True)
                 c_o1, c_o2 = st.columns(2)
                 with c_o1:
                     combine_dupes = st.checkbox("Combine duplicate items", value=True)
@@ -2001,6 +2209,9 @@ with tab_quote:
 
                 if ignore_hidden and (total_hidden_rows > 0 or total_hidden_sheets > 0):
                     st.success(f"🧹 Automatically skipped **{total_hidden_rows} hidden row(s)** and **{total_hidden_sheets} hidden sheet(s)**.")
+
+                if only_bom_named:
+                    all_sources = filter_bom_sources(all_sources, only_bom_named=True)
 
                 if not all_sources:
                     st.error("Could not detect a BOM table with Description and QTY columns in the uploaded file(s).")
@@ -2375,7 +2586,12 @@ with tab_quote:
 
             c_r1, c_r2, c_r3, c_r4 = st.columns(4)
             with c_r1:
-                profit_pct = st.number_input("Profit % (Cell L2)", min_value=0.0, max_value=500.0, value=float(loaded_rev.get("profit_pct", 12.0) if loaded_rev else 12.0), step=0.5)
+                default_prof = float(loaded_rev.get("profit_pct", 12.0) if loaded_rev else 12.0)
+                if is_manager:
+                    profit_pct = st.number_input("Profit % (Cell L2)", min_value=0.0, max_value=500.0, value=default_prof, step=0.5)
+                else:
+                    profit_pct = default_prof
+                    st.text_input("Profit % (Locked)", value="🔒 Protected", disabled=True)
             with c_r2:
                 pf_pct = st.number_input("Packing & Forwarding %", min_value=0.0, max_value=100.0, value=float(loaded_rev.get("pf_pct", 0.0) if loaded_rev else 0.0), step=0.5)
             with c_r3:
@@ -2405,7 +2621,8 @@ with tab_quote:
                 base_df[["main_material", "sub_material", "qty", "purchase_price", "discount"]],
                 width="stretch",
                 hide_index=True,
-                disabled=["main_material", "sub_material"],
+                disabled=["main_material", "sub_material"] if is_manager else ["main_material", "sub_material", "purchase_price", "discount"],
+                column_order=["main_material", "sub_material", "qty", "purchase_price", "discount"] if is_manager else ["main_material", "sub_material", "qty", "discount"],
                 column_config={
                     "main_material": st.column_config.TextColumn("Main Material"),
                     "sub_material": st.column_config.TextColumn("Sub Material", width="large"),
@@ -2430,41 +2647,46 @@ with tab_quote:
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("Basic Material Total", f"₹ {summary['basic_total']:,.2f}")
             k2.metric(f"Grand Total (Incl. {gst_pct:g}% GST)", f"₹ {summary['grand_total_incl_gst']:,.2f}")
-            k3.metric("Net Purchase Cost (After Disc)", f"₹ {summary['total_purchase']:,.2f}")
-            k4.metric("True Net Profit", f"₹ {summary['net_profit_total']:,.2f}", delta=f"{summary['overall_margin_pct']:.1f}% margin")
+            if is_manager:
+                k3.metric("Net Purchase Cost (After Disc)", f"₹ {summary['total_purchase']:,.2f}")
+                k4.metric("True Net Profit", f"₹ {summary['net_profit_total']:,.2f}", delta=f"{summary['overall_margin_pct']:.1f}% margin")
+            else:
+                k3.metric("Net Purchase Cost", "🔒 Manager Only")
+                k4.metric("True Net Profit", "🔒 Manager Only")
             k5.metric("Items with ₹0 Price", summary["zero_rate_count"])
 
-            with st.expander("🔎 View Full Profit/Loss Margin Breakdown per Item", expanded=(summary["loss_item_count"] > 0)):
-                view_cols = [
-                    "Loss Alert",
-                    "main_material",
-                    "sub_material",
-                    "qty",
-                    "purchase_price",
-                    "discount",
-                    "Net Purchase Unit",
-                    "Total Purchase",
-                    "Amnt",
-                    "Net Unit Rate",
-                    "Total Amnt",
-                    "Net Profit",
-                    "Margin %",
-                ]
-                st.dataframe(
-                    calc_df[view_cols].rename(
-                        columns={
-                            "purchase_price": "Vendor List ₹",
-                            "discount": "Discount %",
-                            "Net Purchase Unit": "Actual Vendor Unit ₹",
-                            "Total Purchase": "Actual Vendor Total ₹",
-                            "Amnt": "Quoted List ₹",
-                            "Net Unit Rate": "Cust Net Unit ₹",
-                            "Total Amnt": "Cust Total Amnt ₹",
-                        }
-                    ),
-                    width="stretch",
-                    hide_index=True,
-                )
+            if is_manager:
+                with st.expander("🔎 View Full Profit/Loss Margin Breakdown per Item", expanded=(summary["loss_item_count"] > 0)):
+                    view_cols = [
+                        "Loss Alert",
+                        "main_material",
+                        "sub_material",
+                        "qty",
+                        "purchase_price",
+                        "discount",
+                        "Net Purchase Unit",
+                        "Total Purchase",
+                        "Amnt",
+                        "Net Unit Rate",
+                        "Total Amnt",
+                        "Net Profit",
+                        "Margin %",
+                    ]
+                    st.dataframe(
+                        calc_df[view_cols].rename(
+                            columns={
+                                "purchase_price": "Vendor List ₹",
+                                "discount": "Discount %",
+                                "Net Purchase Unit": "Actual Vendor Unit ₹",
+                                "Total Purchase": "Actual Vendor Total ₹",
+                                "Amnt": "Quoted List ₹",
+                                "Net Unit Rate": "Cust Net Unit ₹",
+                                "Total Amnt": "Cust Total Amnt ₹",
+                            }
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
 
             act1, act2 = st.columns(2)
             with act1:
@@ -2493,6 +2715,7 @@ with tab_quote:
             }
 
             with act2:
+                mgr_approved = st.checkbox("✅ Mark as Manager Approved", value=False, disabled=(not is_manager))
                 if st.button(f"📌 Save to Quotation History as Rev {int(revision_no)}", type="primary", width="stretch"):
                     hist = load_history()
                     snapshot = {
@@ -2515,6 +2738,9 @@ with tab_quote:
                         "net_profit": summary["net_profit_total"],
                         "item_count": len(edited_items),
                         "items": edited_items.to_dict(orient="records"),
+                        "manager_approved": bool(mgr_approved and is_manager),
+                        "approved_by": st.session_state.get("approver_name", "") if (mgr_approved and is_manager) else "",
+                        "approved_at": datetime.now().strftime("%Y-%m-%d %H:%M") if (mgr_approved and is_manager) else "",
                     }
                     hist.insert(0, snapshot)
                     save_history(hist)
@@ -2540,14 +2766,17 @@ with tab_quote:
 
             d1, d2, d3 = st.columns(3)
             with d1:
-                st.download_button(
-                    label=f"⬇️ Internal Costing Excel (Rev {int(revision_no)})",
-                    data=internal_xl,
-                    file_name=f"quotation_{quote_meta['annexure_no']}_Rev{int(revision_no)}_INTERNAL.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    type="primary",
-                    width="stretch",
-                )
+                if is_manager:
+                    st.download_button(
+                        label=f"⬇️ Internal Costing Excel (Rev {int(revision_no)})",
+                        data=internal_xl,
+                        file_name=f"quotation_{quote_meta['annexure_no']}_Rev{int(revision_no)}_INTERNAL.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        type="primary",
+                        width="stretch",
+                    )
+                else:
+                    st.info("🔒 Unlock Manager Mode to download Internal Costing Excel.")
             with d2:
                 st.download_button(
                     label="⬇️ Customer Excel (Branded + GST)",
@@ -2569,97 +2798,121 @@ with tab_quote:
                 else:
                     st.info("Run `pip install fpdf2` to enable Customer PDF export.")
 
+            with st.expander("📲 1-Click WhatsApp & Email Summary Draft"):
+                sh1, sh2 = st.columns(2)
+                with sh1:
+                    wa_phone = st.text_input("Client WhatsApp Number (with country code, e.g. 9198XXXXXXXX)", key="wa_phone_in")
+                with sh2:
+                    client_email = st.text_input("Client Email Address", placeholder="buyer@client.com", key="client_email_in")
+
+                draft_msg = build_share_summary_text(quote_meta, summary, len(edited_items))
+                st.code(draft_msg, language=None)
+
+                clean_phone = re.sub(r"\D", "", wa_phone)
+                wa_url = f"https://wa.me/{clean_phone}?text={quote(draft_msg)}" if clean_phone else f"https://wa.me/?text={quote(draft_msg)}"
+                email_subj = f"Quotation {quote_meta['annexure_no']} (Rev {quote_meta['revision']}) - {quote_meta.get('project') or 'Sundry Items'}"
+                mailto_url = f"mailto:{client_email.strip()}?subject={quote(email_subj)}&body={quote(draft_msg.replace('*', ''))}"
+
+                b_wa, b_em = st.columns(2)
+                with b_wa:
+                    st.link_button("💬 Open in WhatsApp", wa_url, width="stretch")
+                with b_em:
+                    st.link_button("📧 Open in Email Client", mailto_url, width="stretch")
+
 
 # ============================================================
 # TAB 2: MASTERSHEET DATABASE
 # ============================================================
 with tab_master:
-    st.subheader("🗄️ Mastersheet Rate & Discount Database")
-    st.caption(f"Total items: **{len(master_df)}** across **{master_df['main_material'].nunique()}** Main Material groups.")
+    if not is_manager:
+        st.warning("🔒 Mastersheet Rate Database is locked. Unlock Manager Mode in the left sidebar to view or edit purchase prices.")
+    else:
+        st.subheader("🗄️ Mastersheet Rate & Discount Database")
+        st.caption(f"Total items: **{len(master_df)}** across **{master_df['main_material'].nunique()}** Main Material groups.")
 
-    m_tab_edit, m_tab_add, m_tab_io = st.tabs(["✏️ View, Edit & Delete", "➕ Add New Item", "📤 Import / Export Backup"])
+        m_tab_edit, m_tab_add, m_tab_io = st.tabs(["✏️ View, Edit & Delete", "➕ Add New Item", "📤 Import / Export Backup"])
 
-    with m_tab_edit:
-        search_q = st.text_input("🔎 Quick Search (clear search to edit/delete rows):", placeholder="Type e.g. M20, LUGS, CABLE TIE...")
-        if search_q.strip():
-            mask = (
-                master_df["main_material"].str.contains(search_q, case=False, na=False)
-                | master_df["sub_material"].str.contains(search_q, case=False, na=False)
-            )
-            st.info(f"Showing {mask.sum()} matching item(s). Clear the search box to edit or delete rows.")
-            st.dataframe(master_df[mask], width="stretch", hide_index=True)
-        else:
-            edited_df = st.data_editor(
-                master_df,
-                num_rows="dynamic",
-                width="stretch",
-                key="master_editor",
-                column_config={
-                    "main_material": st.column_config.TextColumn("Main Material", required=True),
-                    "sub_material": st.column_config.TextColumn("Sub Material", required=True, width="large"),
-                    "purchase_price": st.column_config.NumberColumn("Purchase List Price", min_value=0.0, format="%.2f"),
-                    "discount": st.column_config.NumberColumn("Discount (%)", min_value=0.0, max_value=100.0, format="%.2f"),
-                },
-            )
-            if st.button("💾 Save All Changes to Mastersheet", type="primary"):
-                save_mastersheet(edited_df)
-                st.success("✅ Mastersheet saved successfully!")
-                st.rerun()
-
-    with m_tab_add:
-        existing_mains = sorted([m for m in master_df["main_material"].unique().tolist() if m])
-        with st.form("add_item_form", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            with c1:
-                chosen_main = st.selectbox("Select Existing Main Material", options=["-- Create New Main Material --"] + existing_mains)
-            with c2:
-                new_main_text = st.text_input("Or Type New Main Material Name")
-            new_sub = st.text_input("Sub Material Description *")
-            c3, c4 = st.columns(2)
-            with c3:
-                new_price = st.number_input("Purchase List Price", min_value=0.0, value=0.0, step=1.0)
-            with c4:
-                new_disc = st.number_input("Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
-            if st.form_submit_button("➕ Add to Mastersheet", type="primary"):
-                final_main = new_main_text.strip() if new_main_text.strip() else ("" if chosen_main.startswith("--") else chosen_main)
-                if not final_main or not new_sub.strip():
-                    st.error("Please provide both a **Main Material** and a **Sub Material**.")
-                else:
-                    new_row = pd.DataFrame([{"main_material": final_main, "sub_material": new_sub.strip(), "purchase_price": float(new_price), "discount": float(new_disc)}])
-                    save_mastersheet(pd.concat([master_df, new_row], ignore_index=True))
-                    st.success(f"✅ Added `{new_sub.strip()}` under `{final_main}`!")
+        with m_tab_edit:
+            search_q = st.text_input("🔎 Quick Search (clear search to edit/delete rows):", placeholder="Type e.g. M20, LUGS, CABLE TIE...")
+            if search_q.strip():
+                mask = (
+                    master_df["main_material"].str.contains(search_q, case=False, na=False)
+                    | master_df["sub_material"].str.contains(search_q, case=False, na=False)
+                )
+                st.info(f"Showing {mask.sum()} matching item(s). Clear the search box to edit or delete rows.")
+                st.dataframe(master_df[mask], width="stretch", hide_index=True)
+            else:
+                edited_df = st.data_editor(
+                    master_df,
+                    num_rows="dynamic",
+                    width="stretch",
+                    key="master_editor",
+                    column_config={
+                        "main_material": st.column_config.TextColumn("Main Material", required=True),
+                        "sub_material": st.column_config.TextColumn("Sub Material", required=True, width="large"),
+                        "purchase_price": st.column_config.NumberColumn("Purchase List Price", min_value=0.0, format="%.2f"),
+                        "discount": st.column_config.NumberColumn("Discount (%)", min_value=0.0, max_value=100.0, format="%.2f"),
+                    },
+                )
+                if st.button("💾 Save All Changes to Mastersheet", type="primary"):
+                    save_mastersheet(edited_df)
+                    st.success("✅ Mastersheet saved successfully!")
                     st.rerun()
 
-    with m_tab_io:
-        up_master = st.file_uploader("Upload Mastersheet File (CSV / Excel)", type=["csv", "xlsx", "xls"], key="master_upload")
-        import_mode = st.radio("Import Mode:", ["Merge (Add new & update existing)", "Replace Entire Mastersheet"], horizontal=True)
-        if up_master and st.button("📥 Import Mastersheet Now", type="primary"):
-            try:
-                in_df = pd.read_csv(up_master, encoding="utf-8-sig") if up_master.name.lower().endswith(".csv") else pd.read_excel(up_master)
-                in_df = clean_master_df(in_df)
-                if import_mode.startswith("Replace"):
-                    save_mastersheet(in_df)
-                    st.success(f"✅ Replaced Mastersheet with {len(in_df)} items!")
-                else:
-                    combined = pd.concat([master_df, in_df], ignore_index=True)
-                    combined["_k"] = combined["sub_material"].apply(strict_alnum_key)
-                    combined = combined.drop_duplicates(subset=["_k"], keep="last").drop(columns=["_k"])
-                    save_mastersheet(combined)
-                    st.success(f"✅ Merged! Mastersheet now has {len(combined)} items.")
-                st.rerun()
-            except Exception as e:
-                st.error(f"Import failed: {e}")
+        with m_tab_add:
+            existing_mains = sorted([m for m in master_df["main_material"].unique().tolist() if m])
+            with st.form("add_item_form", clear_on_submit=True):
+                c1, c2 = st.columns(2)
+                with c1:
+                    chosen_main = st.selectbox("Select Existing Main Material", options=["-- Create New Main Material --"] + existing_mains)
+                with c2:
+                    new_main_text = st.text_input("Or Type New Main Material Name")
+                new_sub = st.text_input("Sub Material Description *")
+                c3, c4 = st.columns(2)
+                with c3:
+                    new_price = st.number_input("Purchase List Price", min_value=0.0, value=0.0, step=1.0)
+                with c4:
+                    new_disc = st.number_input("Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
+                if st.form_submit_button("➕ Add to Mastersheet", type="primary"):
+                    final_main = new_main_text.strip() if new_main_text.strip() else ("" if chosen_main.startswith("--") else chosen_main)
+                    if not final_main or not new_sub.strip():
+                        st.error("Please provide both a **Main Material** and a **Sub Material**.")
+                    else:
+                        new_row = pd.DataFrame([{"main_material": final_main, "sub_material": new_sub.strip(), "purchase_price": float(new_price), "discount": float(new_disc)}])
+                        save_mastersheet(pd.concat([master_df, new_row], ignore_index=True))
+                        st.success(f"✅ Added `{new_sub.strip()}` under `{final_main}`!")
+                        st.rerun()
 
-        st.divider()
-        e1, e2 = st.columns(2)
-        with e1:
-            st.download_button("⬇️ Export CSV Backup", data=master_df.to_csv(index=False).encode("utf-8-sig"), file_name="mastersheet_backup.csv", mime="text/csv", width="stretch")
-        with e2:
-            xl_buf = io.BytesIO()
-            with pd.ExcelWriter(xl_buf, engine="openpyxl") as writer:
-                master_df.to_excel(writer, index=False, sheet_name="Mastersheet")
-            xl_buf.seek(0)
-            st.download_button("⬇️ Export Excel Backup", data=xl_buf, file_name="mastersheet_backup.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        with m_tab_io:
+            up_master = st.file_uploader("Upload Mastersheet File (CSV / Excel)", type=["csv", "xlsx", "xls"], key="master_upload")
+            import_mode = st.radio("Import Mode:", ["Merge (Add new & update existing)", "Replace Entire Mastersheet"], horizontal=True)
+            if up_master and st.button("📥 Import Mastersheet Now", type="primary"):
+                try:
+                    in_df = pd.read_csv(up_master, encoding="utf-8-sig") if up_master.name.lower().endswith(".csv") else pd.read_excel(up_master)
+                    in_df = clean_master_df(in_df)
+                    if import_mode.startswith("Replace"):
+                        save_mastersheet(in_df)
+                        st.success(f"✅ Replaced Mastersheet with {len(in_df)} items!")
+                    else:
+                        combined = pd.concat([master_df, in_df], ignore_index=True)
+                        combined["_k"] = combined["sub_material"].apply(strict_alnum_key)
+                        combined = combined.drop_duplicates(subset=["_k"], keep="last").drop(columns=["_k"])
+                        save_mastersheet(combined)
+                        st.success(f"✅ Merged! Mastersheet now has {len(combined)} items.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Import failed: {e}")
+
+            st.divider()
+            e1, e2 = st.columns(2)
+            with e1:
+                st.download_button("⬇️ Export CSV Backup", data=master_df.to_csv(index=False).encode("utf-8-sig"), file_name="mastersheet_backup.csv", mime="text/csv", width="stretch")
+            with e2:
+                xl_buf = io.BytesIO()
+                with pd.ExcelWriter(xl_buf, engine="openpyxl") as writer:
+                    master_df.to_excel(writer, index=False, sheet_name="Mastersheet")
+                xl_buf.seek(0)
+                st.download_button("⬇️ Export Excel Backup", data=xl_buf, file_name="mastersheet_backup.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
 
 
 # ============================================================
@@ -2845,83 +3098,93 @@ with tab_history:
 # TAB 5: CLOUD SYNC & 1-CLICK STREAMLIT SECRETS TOML GENERATOR
 # ============================================================
 with tab_cloud:
-    st.subheader("☁️ Live Google Sheets Sync & Streamlit Cloud Secrets Helper")
-
-    if not HAS_GSPREAD:
-        st.warning("Install Google Sheets libraries first: `pip install gspread google-auth`")
-
-    cfg = load_cloud_config()
-    if cfg.get("source") == "streamlit_secrets":
-        st.success("✅ **Active on Streamlit Cloud:** Connected securely via `st.secrets` (Google Sheets Auto-Sync is ON).")
+    if not is_manager:
+        st.warning("🔒 Cloud Sync & Secrets are locked. Unlock Manager Mode in the left sidebar.")
     else:
-        st.markdown("#### Step 1: Connect Your Google Sheet")
-        gs_url = st.text_input("Google Sheet URL", value=cfg.get("gsheet_url", ""), placeholder="https://docs.google.com/spreadsheets/d/.../edit")
-        sa_file = st.file_uploader("Upload Google Service Account JSON Key", type=["json"], key="sa_uploader")
-        auto_sync_chk = st.checkbox("Auto-push changes to Google Sheets on every Save (Local PC)", value=bool(cfg.get("auto_sync", False)))
+        st.subheader("☁️ Live Google Sheets Sync & Streamlit Cloud Secrets Helper")
 
-        sa_data = cfg.get("service_account")
-        if sa_file is not None:
-            try:
-                sa_data = json.load(sa_file)
-                st.success(f"✅ JSON Key Loaded! Share your Google Sheet as **Editor** with: `{sa_data.get('client_email', '')}`")
-            except Exception as e:
-                st.error(f"Invalid JSON file: {e}")
+        if not HAS_GSPREAD:
+            st.warning("Install Google Sheets libraries first: `pip install gspread google-auth`")
 
-        c_save, c_toml = st.columns(2)
-        with c_save:
-            if st.button("💾 Save Connection Locally", type="primary", width="stretch"):
-                if not gs_url.strip() or not sa_data:
-                    st.error("Please provide both the Google Sheet URL and Service Account JSON key.")
-                else:
-                    save_cloud_config({"enabled": True, "auto_sync": auto_sync_chk, "gsheet_url": gs_url.strip(), "service_account": sa_data})
-                    st.success("✅ Saved locally! You can now Push/Pull below.")
+        cfg = load_cloud_config()
+        if cfg.get("source") == "streamlit_secrets":
+            st.success("✅ **Active on Streamlit Cloud:** Connected securely via `st.secrets` (Google Sheets Auto-Sync is ON).")
+        else:
+            st.markdown("#### Step 1: Connect Your Google Sheet")
+            gs_url = st.text_input("Google Sheet URL", value=cfg.get("gsheet_url", ""), placeholder="https://docs.google.com/spreadsheets/d/.../edit")
+            sa_file = st.file_uploader("Upload Google Service Account JSON Key", type=["json"], key="sa_uploader")
+            auto_sync_chk = st.checkbox("Auto-push changes to Google Sheets on every Save (Local PC)", value=bool(cfg.get("auto_sync", False)))
+
+            sa_data = cfg.get("service_account")
+            if sa_file is not None:
+                try:
+                    sa_data = json.load(sa_file)
+                    st.success(f"✅ JSON Key Loaded! Share your Google Sheet as **Editor** with: `{sa_data.get('client_email', '')}`")
+                except Exception as e:
+                    st.error(f"Invalid JSON file: {e}")
+
+            c_save, c_toml = st.columns(2)
+            with c_save:
+                if st.button("💾 Save Connection Locally", type="primary", width="stretch"):
+                    if not gs_url.strip() or not sa_data:
+                        st.error("Please provide both the Google Sheet URL and Service Account JSON key.")
+                    else:
+                        save_cloud_config({"enabled": True, "auto_sync": auto_sync_chk, "gsheet_url": gs_url.strip(), "service_account": sa_data})
+                        st.success("✅ Saved locally! You can now Push/Pull below.")
+                        st.rerun()
+
+            with c_toml:
+                if st.button("🛠️ Generate Streamlit Cloud Secrets TOML", width="stretch"):
+                    if not gs_url.strip() or not sa_data:
+                        st.error("Paste your Google Sheet URL and upload your JSON key first.")
+                    else:
+                        st.session_state["generated_toml"] = generate_streamlit_toml(gs_url.strip(), sa_data)
+
+            if st.session_state.get("generated_toml"):
+                st.markdown("#### 📋 Copy & Paste Into Streamlit Cloud (`App Settings → Secrets`)")
+                st.caption("Click the copy icon in the top-right corner of the box below, then paste directly into Streamlit Community Cloud → Settings → Secrets → Save.")
+                st.code(st.session_state["generated_toml"], language="toml")
+
+        st.divider()
+        st.markdown("#### Manual Sync Controls")
+        s1, s2, s3 = st.columns(3)
+        with s1:
+            if st.button("⬆️ Push Local Data → Google Sheet", width="stretch"):
+                try:
+                    cfg_now = load_cloud_config()
+                    push_df_to_gsheet(load_mastersheet(), "Mastersheet", cfg_now)
+                    push_df_to_gsheet(load_aliases(), "Alias_Memory", cfg_now)
+                    push_history_to_gsheet(load_history(), cfg_now)
+                    st.success("✅ Pushed Mastersheet, Alias Memory, and Quotation History to Google Sheets!")
+                except Exception as e:
+                    st.error(f"Push failed: {e}")
+        with s2:
+            if st.button("⬇️ Pull Google Sheet → Local App", width="stretch"):
+                try:
+                    cfg_now = load_cloud_config()
+                    m_cloud = pull_df_from_gsheet("Mastersheet", MASTER_COLS, cfg_now)
+                    if not m_cloud.empty:
+                        save_mastersheet(m_cloud, sync_cloud=False)
+                    a_cloud = pull_df_from_gsheet("Alias_Memory", ALIAS_COLS, cfg_now)
+                    if not a_cloud.empty:
+                        save_aliases(a_cloud, sync_cloud=False)
+                    h_cloud = pull_history_from_gsheet(cfg_now)
+                    if h_cloud:
+                        save_history(h_cloud, sync_cloud=False)
+                    st.success("✅ Pulled latest live data from Google Sheets!")
                     st.rerun()
-
-        with c_toml:
-            if st.button("🛠️ Generate Streamlit Cloud Secrets TOML", width="stretch"):
-                if not gs_url.strip() or not sa_data:
-                    st.error("Paste your Google Sheet URL and upload your JSON key first.")
-                else:
-                    st.session_state["generated_toml"] = generate_streamlit_toml(gs_url.strip(), sa_data)
-
-        if st.session_state.get("generated_toml"):
-            st.markdown("#### 📋 Copy & Paste Into Streamlit Cloud (`App Settings → Secrets`)")
-            st.caption("Click the copy icon in the top-right corner of the box below, then paste directly into Streamlit Community Cloud → Settings → Secrets → Save.")
-            st.code(st.session_state["generated_toml"], language="toml")
-
-    st.divider()
-    st.markdown("#### Manual Sync Controls")
-    s1, s2, s3 = st.columns(3)
-    with s1:
-        if st.button("⬆️ Push Local Data → Google Sheet", width="stretch"):
-            try:
-                cfg_now = load_cloud_config()
-                push_df_to_gsheet(load_mastersheet(), "Mastersheet", cfg_now)
-                push_df_to_gsheet(load_aliases(), "Alias_Memory", cfg_now)
-                push_history_to_gsheet(load_history(), cfg_now)
-                st.success("✅ Pushed Mastersheet, Alias Memory, and Quotation History to Google Sheets!")
-            except Exception as e:
-                st.error(f"Push failed: {e}")
-    with s2:
-        if st.button("⬇️ Pull Google Sheet → Local App", width="stretch"):
-            try:
-                cfg_now = load_cloud_config()
-                m_cloud = pull_df_from_gsheet("Mastersheet", MASTER_COLS, cfg_now)
-                if not m_cloud.empty:
-                    save_mastersheet(m_cloud, sync_cloud=False)
-                a_cloud = pull_df_from_gsheet("Alias_Memory", ALIAS_COLS, cfg_now)
-                if not a_cloud.empty:
-                    save_aliases(a_cloud, sync_cloud=False)
-                h_cloud = pull_history_from_gsheet(cfg_now)
-                if h_cloud:
-                    save_history(h_cloud, sync_cloud=False)
-                st.success("✅ Pulled latest live data from Google Sheets!")
+                except Exception as e:
+                    st.error(f"Pull failed: {e}")
+        with s3:
+            if st.button("🔌 Disconnect Cloud (Stay Offline)", width="stretch"):
+                if os.path.exists(CLOUD_CFG_FILE):
+                    os.remove(CLOUD_CFG_FILE)
+                st.info("Switched back to local offline mode.")
                 st.rerun()
-            except Exception as e:
-                st.error(f"Pull failed: {e}")
-    with s3:
-        if st.button("🔌 Disconnect Cloud (Stay Offline)", width="stretch"):
-            if os.path.exists(CLOUD_CFG_FILE):
-                os.remove(CLOUD_CFG_FILE)
-            st.info("Switched back to local offline mode.")
-            st.rerun()
+
+
+# ============================================================
+# TAB 6: BOM VS. QUOTATION ANALYTICS DASHBOARD
+# ============================================================
+with tab_analytics:
+    render_analytics_dashboard(history_list, is_manager=is_manager)
