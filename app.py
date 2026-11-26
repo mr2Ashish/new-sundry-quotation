@@ -3,7 +3,8 @@ import json
 import os
 import re
 import tempfile
-from datetime import datetime
+import math
+from datetime import date, datetime
 from difflib import SequenceMatcher
 from urllib.parse import quote
 
@@ -56,7 +57,7 @@ HISTORY_FILE = "quotation_history.json"
 CLOUD_CFG_FILE = "gsheet_config.json"
 LOGO_FILE = "company_logo.png"
 
-MASTER_COLS = ["main_material", "sub_material", "purchase_price", "discount"]
+MASTER_COLS = ["main_material", "sub_material", "purchase_price", "discount", "pack_size", "last_updated"]
 ALIAS_COLS = ["bom_strict_key", "bom_sample_name", "master_strict_key", "master_sub_material", "created_at"]
 
 DEFAULT_TERMS = """1. Prices: Ex-Works, exclusive of GST and P&F unless specified above.
@@ -471,17 +472,28 @@ def clean_master_df(df: pd.DataFrame) -> pd.DataFrame:
             rename_map[col] = "purchase_price"
         elif "disc" in c:
             rename_map[col] = "discount"
+        elif "pack" in c or "moq" in c:
+            rename_map[col] = "pack_size"
+        elif "updated" in c or "date" in c:
+            rename_map[col] = "last_updated"
     df = df.rename(columns=rename_map)
 
     for col in MASTER_COLS:
         if col not in df.columns:
-            df[col] = "" if col in ("main_material", "sub_material") else 0.0
+            if col in ("main_material", "sub_material", "last_updated"):
+                df[col] = ""
+            elif col == "pack_size":
+                df[col] = 1.0
+            else:
+                df[col] = 0.0
 
     df = df[MASTER_COLS]
     df["main_material"] = df["main_material"].fillna("").astype(str).str.strip()
     df["sub_material"] = df["sub_material"].fillna("").astype(str).str.strip()
     df["purchase_price"] = pd.to_numeric(df["purchase_price"], errors="coerce").fillna(0.0)
     df["discount"] = pd.to_numeric(df["discount"], errors="coerce").fillna(0.0)
+    df["pack_size"] = pd.to_numeric(df["pack_size"], errors="coerce").fillna(1.0).clip(lower=1.0)
+    df["last_updated"] = df["last_updated"].fillna("").astype(str).str.strip()
     return df[df["sub_material"] != ""].reset_index(drop=True)
 
 
@@ -490,21 +502,52 @@ def load_mastersheet() -> pd.DataFrame:
         return clean_master_df(pd.read_csv(DB_FILE, encoding="utf-8-sig"))
     if os.path.exists(INITIAL_SEED_FILE):
         df = clean_master_df(pd.read_csv(INITIAL_SEED_FILE, encoding="utf-8-sig"))
-        save_mastersheet(df, sync_cloud=False)
+        save_mastersheet(df, sync_cloud=False, auto_stamp=False)
         return df
+    today_str = date.today().strftime("%Y-%m-%d")
     starter = pd.DataFrame(
         [
-            {"main_material": "CABLE TIE", "sub_material": "CABLE TIE 100MM (100 TIES /PACK)", "purchase_price": 52.0, "discount": 50.0},
-            {"main_material": "CABLE TIE", "sub_material": "CABLE TIE 200MM (100 TIES /PACK)", "purchase_price": 153.0, "discount": 50.0},
-            {"main_material": "BLIND - SIGNAL", "sub_material": 'BLIND FOR CABLE GLAND 1/2" NPT', "purchase_price": 133.0, "discount": 0.0},
+            {"main_material": "CABLE TIE", "sub_material": "CABLE TIE 100MM (100 TIES /PACK)", "purchase_price": 52.0, "discount": 50.0, "pack_size": 1.0, "last_updated": today_str},
+            {"main_material": "CABLE TIE", "sub_material": "CABLE TIE 200MM (100 TIES /PACK)", "purchase_price": 153.0, "discount": 50.0, "pack_size": 1.0, "last_updated": today_str},
+            {"main_material": "BLIND - SIGNAL", "sub_material": 'BLIND FOR CABLE GLAND 1/2" NPT', "purchase_price": 133.0, "discount": 0.0, "pack_size": 1.0, "last_updated": today_str},
         ]
     )
-    save_mastersheet(starter, sync_cloud=False)
+    save_mastersheet(starter, sync_cloud=False, auto_stamp=False)
     return starter
 
 
-def save_mastersheet(df: pd.DataFrame, sync_cloud: bool = True) -> None:
+def save_mastersheet(df: pd.DataFrame, sync_cloud: bool = True, auto_stamp: bool = True) -> None:
     cleaned = clean_master_df(df)
+    if auto_stamp:
+        today_str = date.today().strftime("%Y-%m-%d")
+        old_map = {}
+        if os.path.exists(DB_FILE):
+            try:
+                old_df = clean_master_df(pd.read_csv(DB_FILE, encoding="utf-8-sig"))
+                for _, r in old_df.iterrows():
+                    old_map[strict_alnum_key(r["sub_material"])] = (
+                        float(r["purchase_price"]),
+                        float(r["discount"]),
+                        str(r["last_updated"]).strip(),
+                    )
+            except Exception:
+                old_map = {}
+
+        new_dates = []
+        for _, r in cleaned.iterrows():
+            k = strict_alnum_key(r["sub_material"])
+            cur_dt = str(r["last_updated"]).strip()
+            p_now, d_now = float(r["purchase_price"]), float(r["discount"])
+            if k not in old_map:
+                new_dates.append(cur_dt if cur_dt else (today_str if p_now > 0 else ""))
+            else:
+                p_old, d_old, dt_old = old_map[k]
+                if abs(p_now - p_old) > 1e-6 or abs(d_now - d_old) > 1e-6:
+                    new_dates.append(today_str)
+                else:
+                    new_dates.append(cur_dt if cur_dt else dt_old)
+        cleaned["last_updated"] = new_dates
+
     cleaned.to_csv(DB_FILE, index=False, encoding="utf-8-sig")
     if sync_cloud:
         cfg = load_cloud_config()
@@ -861,6 +904,134 @@ def read_any_bom_file(uploaded_file, ignore_hidden: bool = True):
 
 
 # ============================================================
+# STALE-RATE RADAR, MOQ/WASTAGE BUFFER & REVERSE-BUDGET ENGINES
+# ============================================================
+def check_rate_freshness(date_str: str, max_age_days: int = 60):
+    """Returns (badge_text, age_days_or_None, is_stale_bool)."""
+    s = str(date_str or "").strip()
+    if not s or s.lower() in ("nan", "none", "nat"):
+        return "⚪ Undated", None, True
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            dt = datetime.strptime(s[:10], fmt).date()
+            age = max(0, (date.today() - dt).days)
+            if age > max_age_days:
+                return f"🟠 Stale ({age}d old)", age, True
+            return f"🟢 Fresh ({age}d)", age, False
+        except ValueError:
+            continue
+    return "⚪ Invalid Date", None, True
+
+
+def build_stale_rfq_excel(stale_df: pd.DataFrame) -> io.BytesIO:
+    """Exports stale/undated BOM items into a clean Vendor RFQ Excel sheet."""
+    cols = [c for c in ["main_material", "sub_material", "qty", "purchase_price", "discount", "last_updated", "Rate Status"] if c in stale_df.columns]
+    out_df = stale_df[cols].copy()
+    out_df["Vendor Latest Rate (INR)"] = ""
+    out_df["Vendor Discount (%)"] = ""
+    out_df["Delivery / Remarks"] = ""
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        out_df.to_excel(writer, index=False, sheet_name="Rate_Verification_RFQ")
+    buf.seek(0)
+    return buf
+
+
+def apply_moq_and_wastage(
+    df: pd.DataFrame,
+    wastage_by_cat: dict,
+    enable_wastage: bool,
+    enable_moq: bool,
+    pass_buffer_to_customer: bool,
+) -> pd.DataFrame:
+    """
+    Applies optional category wastage % and pack-size/MOQ rounding.
+    - If pass_buffer_to_customer=True: customer QTY & vendor purchase QTY both use buffered/rounded qty.
+    - If pass_buffer_to_customer=False: customer sees exact BOM qty, while internal purchase cost absorbs extra packs/wastage.
+    """
+    out = df.copy()
+    out["bom_qty"] = pd.to_numeric(out["qty"], errors="coerce").fillna(0.0)
+    if "pack_size" not in out.columns:
+        out["pack_size"] = 1.0
+    out["pack_size"] = pd.to_numeric(out["pack_size"], errors="coerce").fillna(1.0).clip(lower=1.0)
+
+    buy_qtys, packs_list, waste_list = [], [], []
+    for _, r in out.iterrows():
+        q = float(r["bom_qty"])
+        cat = str(r.get("main_material", ""))
+        ps = float(r["pack_size"])
+        w_pct = float(wastage_by_cat.get(cat, 0.0)) if enable_wastage else 0.0
+        waste_list.append(w_pct)
+
+        q_buf = q * (1.0 + w_pct / 100.0)
+        if enable_wastage and w_pct > 0 and q_buf > 0:
+            q_buf = float(math.ceil(q_buf))
+
+        if enable_moq and ps > 1.0 and q_buf > 0:
+            n_packs = math.ceil(q_buf / ps)
+            q_order = float(n_packs * ps)
+        else:
+            n_packs = math.ceil(q_buf / ps) if (ps > 0 and q_buf > 0) else 0
+            q_order = q_buf
+
+        buy_qtys.append(q_order)
+        packs_list.append(n_packs)
+
+    out["wastage_pct"] = waste_list
+    out["purchase_qty"] = buy_qtys
+    out["packs_needed"] = packs_list
+    out["extra_buffer_qty"] = out["purchase_qty"] - out["bom_qty"]
+    out["qty"] = out["purchase_qty"] if pass_buffer_to_customer else out["bom_qty"]
+    return out
+
+
+def simulate_reverse_budget(
+    summary: dict,
+    target_value: float,
+    target_is_grand: bool = True,
+    floor_margin_pct: float = 8.0,
+) -> dict:
+    """
+    Reverse-solves Profit % (Cell L2) required to match a client's target Basic or Grand Total.
+    Works accurately in both normal mode and Internal-MOQ-Buffer mode.
+    """
+    sell_base = float(summary.get("sell_base_total", summary.get("total_purchase", 0.0)))
+    total_purchase = float(summary.get("total_purchase", 0.0))
+    pf_pct = float(summary.get("pf_pct", 0.0))
+    gst_pct = float(summary.get("gst_pct", 18.0))
+
+    if sell_base <= 0 or total_purchase <= 0:
+        return {"error": "Cannot simulate while Purchase Cost is ₹0. Fill purchase prices first."}
+
+    if target_is_grand:
+        denom = (1.0 + pf_pct / 100.0) * (1.0 + gst_pct / 100.0)
+        target_basic = target_value / denom
+    else:
+        target_basic = target_value
+
+    req_profit_pct = ((target_basic / sell_base) - 1.0) * 100.0
+    new_net_profit = target_basic - total_purchase
+    true_margin_pct = (new_net_profit / total_purchase) * 100.0
+    new_grand = target_basic * (1.0 + pf_pct / 100.0) * (1.0 + gst_pct / 100.0)
+
+    if new_net_profit < 0 or true_margin_pct < 0:
+        status = "LOSS"
+    elif true_margin_pct < floor_margin_pct:
+        status = "BELOW_FLOOR"
+    else:
+        status = "SAFE"
+
+    return {
+        "target_basic": target_basic,
+        "req_profit_pct": req_profit_pct,
+        "new_net_profit": new_net_profit,
+        "true_margin_pct": true_margin_pct,
+        "new_grand": new_grand,
+        "status": status,
+    }
+
+
+# ============================================================
 # CORRECTED MARGIN & COMMERCIAL CALCULATION ENGINE
 # ============================================================
 def compute_commercials(items_df: pd.DataFrame, profit_pct: float, pf_pct: float, gst_pct: float):
@@ -878,13 +1049,15 @@ def compute_commercials(items_df: pd.DataFrame, profit_pct: float, pf_pct: float
     """
     df = items_df.copy()
     df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0.0)
+    df["purchase_qty"] = pd.to_numeric(df["purchase_qty"], errors="coerce").fillna(df["qty"]) if "purchase_qty" in df.columns else df["qty"]
     df["purchase_price"] = pd.to_numeric(df["purchase_price"], errors="coerce").fillna(0.0)
     df["discount"] = pd.to_numeric(df["discount"], errors="coerce").fillna(0.0)
 
     disc_factor = 1.0 - (df["discount"] / 100.0)
 
     df["Net Purchase Unit"] = df["purchase_price"] * disc_factor
-    df["Total Purchase"] = df["qty"] * df["Net Purchase Unit"]
+    df["Total Purchase"] = df["purchase_qty"] * df["Net Purchase Unit"]
+    df["_sell_base"] = df["qty"] * df["Net Purchase Unit"]
 
     df["Amnt"] = df["purchase_price"] * (1.0 + profit_pct / 100.0)
     df["Net Unit Rate"] = df["Amnt"] * disc_factor
@@ -914,6 +1087,7 @@ def compute_commercials(items_df: pd.DataFrame, profit_pct: float, pf_pct: float
     summary = {
         "basic_total": basic_total,
         "total_purchase": total_purchase,
+        "sell_base_total": float(df["_sell_base"].sum()),
         "pf_pct": pf_pct,
         "pf_amount": pf_amount,
         "taxable_total": taxable_total,
@@ -926,7 +1100,7 @@ def compute_commercials(items_df: pd.DataFrame, profit_pct: float, pf_pct: float
         "loss_total_amount": float(loss_rows["Net Profit"].sum()) if not loss_rows.empty else 0.0,
         "zero_rate_count": int((df["purchase_price"] == 0).sum()),
     }
-    return df, summary
+    return df.drop(columns=["_sell_base"]), summary
 
 
 # ============================================================
@@ -2586,9 +2760,24 @@ with tab_quote:
 
             c_r1, c_r2, c_r3, c_r4 = st.columns(4)
             with c_r1:
-                default_prof = float(loaded_rev.get("profit_pct", 12.0) if loaded_rev else 12.0)
+                # Key is per-revision so loading a different saved revision never shows a stale profit %
+                _pp_key = f"profit_pct_input_{loaded_rev.get('id', 'rev') if loaded_rev else 'new'}"
+                if "negotiated_profit_pct" in st.session_state:
+                    default_prof = float(st.session_state.pop("negotiated_profit_pct"))
+                    st.session_state[_pp_key] = default_prof
+                else:
+                    default_prof = float(loaded_rev.get("profit_pct", 12.0) if loaded_rev else 12.0)
+
                 if is_manager:
-                    profit_pct = st.number_input("Profit % (Cell L2)", min_value=0.0, max_value=500.0, value=default_prof, step=0.5)
+                    _pp_kwargs = {} if _pp_key in st.session_state else {"value": default_prof}
+                    profit_pct = st.number_input(
+                        "Profit % (Cell L2)",
+                        min_value=0.0,
+                        max_value=500.0,
+                        step=0.5,
+                        key=_pp_key,
+                        **_pp_kwargs,
+                    )
                 else:
                     profit_pct = default_prof
                     st.text_input("Profit % (Locked)", value="🔒 Protected", disabled=True)
@@ -2614,6 +2803,74 @@ with tab_quote:
                     )
                 )
 
+            # Enrich base_df with Mastersheet pack_size & last_updated
+            _m_meta = master_df.copy()
+            _m_meta["_k"] = _m_meta["sub_material"].apply(strict_alnum_key)
+            _m_meta_map = _m_meta.drop_duplicates("_k").set_index("_k")[["pack_size", "last_updated"]].to_dict(orient="index")
+            base_df["pack_size"] = base_df["sub_material"].apply(lambda s: float(_m_meta_map.get(strict_alnum_key(s), {}).get("pack_size", 1.0)))
+            base_df["last_updated"] = base_df["sub_material"].apply(lambda s: str(_m_meta_map.get(strict_alnum_key(s), {}).get("last_updated", "")))
+
+            # ========================================================
+            # 📦 PACK-SIZE / MOQ & WASTAGE BUFFER CONTROLS
+            # ========================================================
+            with st.expander("📦 Pack-Size / MOQ Rounding & Category Wastage Buffer", expanded=False):
+                st.caption(
+                    "Set `pack_size` in Mastersheet only for **per-piece** items bought in boxes/packs (e.g., Lugs = 100/box). "
+                    "Leave `pack_size = 1` for items already priced per pack (e.g., Cable Ties / Pack)."
+                )
+                mc1, mc2, mc3 = st.columns([1.1, 1.2, 1.7])
+                with mc1:
+                    enable_moq = st.checkbox("Enable Pack-Size / MOQ Rounding", value=False, key="chk_enable_moq")
+                with mc2:
+                    enable_wastage = st.checkbox("Enable Category Wastage %", value=False, key="chk_enable_wastage")
+                with mc3:
+                    moq_mode = st.radio(
+                        "Buffer Billing Mode:",
+                        ["Pass Buffer to Customer QTY", "Internal Purchase Cost Only (Hide from Customer)"],
+                        horizontal=True,
+                        key="moq_billing_mode",
+                    )
+
+                wastage_by_cat = {}
+                if enable_wastage:
+                    unique_cats = base_df["main_material"].unique().tolist()
+                    st.markdown("**Set Wastage % per Main Material Category:**")
+                    w_cols = st.columns(min(4, max(1, len(unique_cats))))
+                    for idx_c, cat_lbl in enumerate(unique_cats):
+                        default_w = 5.0 if any(k in cat_lbl.upper() for k in ("LUG", "FERRULE", "SLEEVE", "TIE")) else 0.0
+                        with w_cols[idx_c % len(w_cols)]:
+                            wastage_by_cat[cat_lbl] = st.number_input(
+                                f"{cat_lbl[:24]}",
+                                min_value=0.0,
+                                max_value=50.0,
+                                value=default_w,
+                                step=1.0,
+                                key=f"waste_{idx_c}_{strict_alnum_key(cat_lbl)[:12]}",
+                            )
+
+                pass_to_cust = moq_mode.startswith("Pass")
+                base_df = apply_moq_and_wastage(
+                    base_df,
+                    wastage_by_cat=wastage_by_cat,
+                    enable_wastage=enable_wastage,
+                    enable_moq=enable_moq,
+                    pass_buffer_to_customer=pass_to_cust,
+                )
+
+                buffered_items = base_df[base_df["extra_buffer_qty"] > 0]
+                if not buffered_items.empty:
+                    st.info(
+                        f"📦 **{len(buffered_items)} item(s)** adjusted by MOQ/Wastage "
+                        f"(Total extra buffer units: **{buffered_items['extra_buffer_qty'].sum():,.0f}**)."
+                    )
+                    st.dataframe(
+                        buffered_items[["main_material", "sub_material", "bom_qty", "wastage_pct", "pack_size", "packs_needed", "purchase_qty", "qty"]].rename(
+                            columns={"bom_qty": "BOM QTY", "wastage_pct": "Wastage %", "pack_size": "Pack/MOQ", "packs_needed": "Packs", "purchase_qty": "Buy QTY", "qty": "Quoted QTY"}
+                        ),
+                        width="stretch",
+                        hide_index=True,
+                    )
+
             st.subheader("📑 Editable Quotation & Live Profit / Loss Analysis")
             st.caption("Edit **QTY**, **Purchase List ₹**, or **Vendor/Customer Discount %** below. Net vendor purchase cost & profit recalculate instantly.")
 
@@ -2633,6 +2890,14 @@ with tab_quote:
                 key="quote_rate_editor",
             )
 
+            # Carry MOQ purchase_qty & rate date forward into commercials
+            edited_items["last_updated"] = base_df["last_updated"].values
+            edited_items["pack_size"] = base_df["pack_size"].values
+            if (st.session_state.get("chk_enable_moq") or st.session_state.get("chk_enable_wastage")) and not st.session_state.get("moq_billing_mode", "Pass").startswith("Pass"):
+                edited_items["purchase_qty"] = base_df["purchase_qty"].values
+            else:
+                edited_items["purchase_qty"] = edited_items["qty"].values
+
             calc_df, summary = compute_commercials(edited_items, profit_pct=profit_pct, pf_pct=pf_pct, gst_pct=gst_pct)
 
             if summary["loss_item_count"] > 0:
@@ -2643,6 +2908,122 @@ with tab_quote:
 
             if summary["zero_rate_count"] > 0:
                 st.warning(f"⚠️ **{summary['zero_rate_count']} item(s)** currently have a **₹0.00 Purchase Price**. Edit them directly in the table above.")
+
+            # ========================================================
+            # ⏳ STALE-RATE EXPIRY RADAR
+            # ========================================================
+            stale_days_limit = st.sidebar.number_input(
+                "⏳ Rate Expiry Alert (Days)",
+                min_value=7,
+                max_value=365,
+                value=60,
+                step=15,
+                help="Flags quoted items whose Mastersheet price is older than this many days.",
+            )
+            fresh_info = calc_df["last_updated"].apply(lambda d: check_rate_freshness(d, max_age_days=int(stale_days_limit)))
+            calc_df["Rate Status"] = [x[0] for x in fresh_info]
+            calc_df["_is_stale"] = [x[2] for x in fresh_info]
+            stale_df = calc_df[(calc_df["purchase_price"] > 0) & (calc_df["_is_stale"])]
+
+            if not stale_df.empty:
+                st.warning(
+                    f"⏳ **STALE-RATE RADAR:** **{len(stale_df)} priced item(s)** have rates older than **{int(stale_days_limit)} days** (or undated). "
+                    "Verify supplier prices before finalizing this quotation."
+                )
+                with st.expander(f"🔎 Inspect {len(stale_df)} Stale / Undated Rate Item(s) & Export Vendor RFQ"):
+                    st.dataframe(
+                        stale_df[["main_material", "sub_material", "qty", "purchase_price", "discount", "last_updated", "Rate Status"]],
+                        width="stretch",
+                        hide_index=True,
+                    )
+                    sr1, sr2 = st.columns(2)
+                    with sr1:
+                        st.download_button(
+                            "⬇️ Export Stale Items as Vendor RFQ (.xlsx)",
+                            data=build_stale_rfq_excel(stale_df),
+                            file_name=f"Vendor_RFQ_StaleRates_{annexure_no}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                        )
+                    with sr2:
+                        if is_manager and st.button("✅ Mark All Listed Rates Verified Today", width="stretch"):
+                            today_str = date.today().strftime("%Y-%m-%d")
+                            stale_keys = set(stale_df["sub_material"].apply(strict_alnum_key))
+                            upd_m = master_df.copy()
+                            upd_m["_k"] = upd_m["sub_material"].apply(strict_alnum_key)
+                            upd_m.loc[upd_m["_k"].isin(stale_keys), "last_updated"] = today_str
+                            save_mastersheet(upd_m.drop(columns=["_k"]), auto_stamp=False)
+                            st.success(f"✅ Marked {len(stale_keys)} item(s) verified on {today_str}!")
+                            st.rerun()
+
+            # ========================================================
+            # 🎯 REVERSE-BUDGET NEGOTIATION SIMULATOR
+            # ========================================================
+            with st.expander("🎯 Reverse-Budget Negotiation Simulator (Match Client Target Price)", expanded=False):
+                if not is_manager:
+                    st.info("🔒 Unlock **Manager Mode** in the sidebar to run Reverse-Budget margin simulations.")
+                else:
+                    nc1, nc2, nc3 = st.columns([1.4, 1.4, 1.0])
+                    with nc1:
+                        target_basis = st.radio(
+                            "Client Target Price Type:",
+                            ["Grand Total (Incl. P&F + GST)", "Basic Material Total (Ex-Works)"],
+                            key="neg_target_basis",
+                        )
+                    with nc2:
+                        default_target = float(summary["grand_total_incl_gst"] if target_basis.startswith("Grand") else summary["basic_total"])
+                        client_target = st.number_input(
+                            "Client Target Price (₹)",
+                            min_value=0.0,
+                            value=round(default_target, 2),
+                            step=1000.0,
+                            key="neg_client_target",
+                        )
+                    with nc3:
+                        floor_margin = st.number_input(
+                            "Min Floor Margin %",
+                            min_value=0.0,
+                            max_value=100.0,
+                            value=8.0,
+                            step=1.0,
+                            key="neg_floor_margin",
+                        )
+
+                    sim = simulate_reverse_budget(
+                        summary=summary,
+                        target_value=client_target,
+                        target_is_grand=target_basis.startswith("Grand"),
+                        floor_margin_pct=floor_margin,
+                    )
+                    if "error" in sim:
+                        st.warning(sim["error"])
+                    else:
+                        sm1, sm2, sm3, sm4 = st.columns(4)
+                        sm1.metric("Required Profit % (L2)", f"{sim['req_profit_pct']:.2f}%")
+                        sm2.metric("New Basic Total", f"₹ {sim['target_basic']:,.2f}")
+                        sm3.metric("New Net Profit", f"₹ {sim['new_net_profit']:,.2f}")
+                        sm4.metric("True Net Margin %", f"{sim['true_margin_pct']:.2f}%")
+
+                        if sim["status"] == "LOSS":
+                            st.error(
+                                f"🚨 **DO NOT ACCEPT — LOSS DEAL!** Matching ₹{client_target:,.2f} results in a **loss of ₹{abs(sim['new_net_profit']):,.2f}** "
+                                f"({sim['true_margin_pct']:.2f}% margin)."
+                            )
+                        elif sim["status"] == "BELOW_FLOOR":
+                            st.warning(
+                                f"⚠️ **BELOW FLOOR MARGIN ({floor_margin:g}%):** True margin drops to **{sim['true_margin_pct']:.2f}%** "
+                                f"(Profit % L2 = `{sim['req_profit_pct']:.2f}%`). Senior approval advised."
+                            )
+                        else:
+                            st.success(
+                                f"✅ **SAFE TO ACCEPT!** True margin stays at **{sim['true_margin_pct']:.2f}%** "
+                                f"(Net Profit: **₹{sim['new_net_profit']:,.2f}**)."
+                            )
+
+                        if sim["req_profit_pct"] >= 0:
+                            if st.button(f"⚡ Apply {sim['req_profit_pct']:.2f}% Profit to Quotation Now", type="primary"):
+                                st.session_state["negotiated_profit_pct"] = round(sim["req_profit_pct"], 2)
+                                st.rerun()
 
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("Basic Material Total", f"₹ {summary['basic_total']:,.2f}")
@@ -2659,6 +3040,7 @@ with tab_quote:
                 with st.expander("🔎 View Full Profit/Loss Margin Breakdown per Item", expanded=(summary["loss_item_count"] > 0)):
                     view_cols = [
                         "Loss Alert",
+                        "Rate Status",
                         "main_material",
                         "sub_material",
                         "qty",
@@ -2852,6 +3234,8 @@ with tab_master:
                         "sub_material": st.column_config.TextColumn("Sub Material", required=True, width="large"),
                         "purchase_price": st.column_config.NumberColumn("Purchase List Price", min_value=0.0, format="%.2f"),
                         "discount": st.column_config.NumberColumn("Discount (%)", min_value=0.0, max_value=100.0, format="%.2f"),
+                        "pack_size": st.column_config.NumberColumn("Pack / MOQ", min_value=1.0, step=1.0, format="%.0f", help="1 = sold individually or already priced per pack; 100 = sold per box of 100 pcs"),
+                        "last_updated": st.column_config.TextColumn("Rate Updated (YYYY-MM-DD)", help="Auto-stamped whenever Purchase Price or Discount changes"),
                     },
                 )
                 if st.button("💾 Save All Changes to Mastersheet", type="primary"):
@@ -2873,12 +3257,13 @@ with tab_master:
                     new_price = st.number_input("Purchase List Price", min_value=0.0, value=0.0, step=1.0)
                 with c4:
                     new_disc = st.number_input("Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
+                new_pack = st.number_input("Pack Size / MOQ (1 = Single/Per-Pack)", min_value=1.0, value=1.0, step=1.0)
                 if st.form_submit_button("➕ Add to Mastersheet", type="primary"):
                     final_main = new_main_text.strip() if new_main_text.strip() else ("" if chosen_main.startswith("--") else chosen_main)
                     if not final_main or not new_sub.strip():
                         st.error("Please provide both a **Main Material** and a **Sub Material**.")
                     else:
-                        new_row = pd.DataFrame([{"main_material": final_main, "sub_material": new_sub.strip(), "purchase_price": float(new_price), "discount": float(new_disc)}])
+                        new_row = pd.DataFrame([{"main_material": final_main, "sub_material": new_sub.strip(), "purchase_price": float(new_price), "discount": float(new_disc), "pack_size": float(new_pack), "last_updated": date.today().strftime("%Y-%m-%d")}])
                         save_mastersheet(pd.concat([master_df, new_row], ignore_index=True))
                         st.success(f"✅ Added `{new_sub.strip()}` under `{final_main}`!")
                         st.rerun()
