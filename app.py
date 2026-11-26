@@ -56,6 +56,8 @@ ALIAS_FILE = "alias_memory.csv"
 HISTORY_FILE = "quotation_history.json"
 CLOUD_CFG_FILE = "gsheet_config.json"
 LOGO_FILE = "company_logo.png"
+STOCK_FILE = "store_stock_db.csv"
+STOCK_COLS = ["main_material", "sub_material", "available_qty", "bin_location", "last_updated"]
 
 MASTER_COLS = ["main_material", "sub_material", "purchase_price", "discount", "pack_size", "last_updated"]
 ALIAS_COLS = ["bom_strict_key", "bom_sample_name", "master_strict_key", "master_sub_material", "created_at"]
@@ -451,6 +453,9 @@ def bootstrap_from_cloud_once():
             h_cloud = pull_history_from_gsheet(cfg)
             if h_cloud:
                 save_history(h_cloud, sync_cloud=False)
+            s_cloud = pull_df_from_gsheet("Store_Stock", STOCK_COLS, cfg)
+            if not s_cloud.empty:
+                save_store_stock(s_cloud, sync_cloud=False)
         except Exception:
             pass
     st.session_state["_cloud_bootstrapped"] = True
@@ -638,6 +643,165 @@ def save_history(history: list, sync_cloud: bool = True) -> None:
                 st.toast(f"Cloud sync warning (History): {e}", icon="⚠️")
 
 
+# ============================================================
+# 🏭 LIVE STORE STOCK DATABASE & SPLIT ENGINE
+# ============================================================
+def clean_stock_df(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    rename_map = {}
+    for col in df.columns:
+        c = str(col).strip().lower().replace(" ", "_")
+        # NOTE: bin/rack/loc is checked first and "categ" (not "cat") is used, because
+        # "bin_location" contains the letters "cat" and would otherwise be mapped to main_material.
+        if "bin" in c or "rack" in c or "loc" in c:
+            rename_map[col] = "bin_location"
+        elif "main" in c or "categ" in c:
+            rename_map[col] = "main_material"
+        elif "sub" in c or "desc" in c or "item" in c:
+            rename_map[col] = "sub_material"
+        elif "avail" in c or "stock" in c or "qty" in c:
+            rename_map[col] = "available_qty"
+        elif "date" in c or "updated" in c:
+            rename_map[col] = "last_updated"
+    df = df.rename(columns=rename_map)
+
+    for col in STOCK_COLS:
+        if col not in df.columns:
+            df[col] = 0.0 if col == "available_qty" else ""
+
+    df = df[STOCK_COLS]
+    df["main_material"] = df["main_material"].fillna("").astype(str).str.strip()
+    df["sub_material"] = df["sub_material"].fillna("").astype(str).str.strip()
+    df["available_qty"] = pd.to_numeric(df["available_qty"], errors="coerce").fillna(0.0).clip(lower=0.0)
+    df["bin_location"] = df["bin_location"].fillna("").astype(str).str.strip()
+    df["last_updated"] = df["last_updated"].fillna("").astype(str).str.strip()
+    return df[df["sub_material"] != ""].reset_index(drop=True)
+
+
+def load_store_stock() -> pd.DataFrame:
+    if os.path.exists(STOCK_FILE):
+        try:
+            return clean_stock_df(pd.read_csv(STOCK_FILE, encoding="utf-8-sig"))
+        except Exception:
+            pass
+    return pd.DataFrame(columns=STOCK_COLS)
+
+
+def save_store_stock(df: pd.DataFrame, sync_cloud: bool = True) -> None:
+    cleaned = clean_stock_df(df)
+    today_str = date.today().strftime("%Y-%m-%d")
+    cleaned["last_updated"] = cleaned["last_updated"].apply(lambda x: x if str(x).strip() else today_str)
+    cleaned.to_csv(STOCK_FILE, index=False, encoding="utf-8-sig")
+    if sync_cloud:
+        cfg = load_cloud_config()
+        if cfg.get("enabled") and cfg.get("auto_sync") and HAS_GSPREAD:
+            try:
+                push_df_to_gsheet(cleaned, "Store_Stock", cfg)
+            except Exception as e:
+                st.toast(f"Cloud sync warning (Store_Stock): {e}", icon="⚠️")
+
+
+def compute_stock_split(calc_df: pd.DataFrame, stock_df: pd.DataFrame):
+    st_clean = clean_stock_df(stock_df) if not stock_df.empty else pd.DataFrame(columns=STOCK_COLS)
+    st_clean["_k"] = st_clean["sub_material"].apply(strict_alnum_key)
+    stock_map = (
+        st_clean.groupby("_k", as_index=True)
+        .agg(available_qty=("available_qty", "sum"), bin_location=("bin_location", "first"))
+        .to_dict(orient="index")
+        if not st_clean.empty
+        else {}
+    )
+
+    rows = []
+    for _, r in calc_df.iterrows():
+        req_qty = float(r.get("purchase_qty", r.get("qty", 0.0)))
+        net_p_unit = float(r.get("Net Purchase Unit", r.get("purchase_price", 0.0)))
+        k = strict_alnum_key(r["sub_material"])
+        st_info = stock_map.get(k, {"available_qty": 0.0, "bin_location": "-"})
+        avail = float(st_info["available_qty"])
+        issue_qty = min(req_qty, avail)
+        buy_qty = max(0.0, req_qty - issue_qty)
+        rem_after = max(0.0, avail - issue_qty)
+
+        status = "🟢 Full Stock" if buy_qty <= 0 else ("🟡 Partial Stock" if issue_qty > 0 else "🔴 Buy Full Qty")
+        rows.append({
+            "Stock Status": status,
+            "Main Material": r["main_material"],
+            "Sub Material": r["sub_material"],
+            "Bin / Rack": st_info.get("bin_location") or "-",
+            "Required QTY": req_qty,
+            "Available Stock": avail,
+            "Issue from Store": issue_qty,
+            "Shortfall to Buy": buy_qty,
+            "Stock Left After": rem_after,
+            "Net Purchase Unit": round(net_p_unit, 2),
+            "Cash Saved (Store)": round(issue_qty * net_p_unit, 2),
+            "Fresh Buy Cost": round(buy_qty * net_p_unit, 2),
+        })
+
+    split_df = pd.DataFrame(rows)
+    stock_summary = {
+        "full_stock_items": int((split_df["Stock Status"] == "🟢 Full Stock").sum()),
+        "partial_stock_items": int((split_df["Stock Status"] == "🟡 Partial Stock").sum()),
+        "buy_full_items": int((split_df["Stock Status"] == "🔴 Buy Full Qty").sum()),
+        "total_cash_saved": float(split_df["Cash Saved (Store)"].sum()),
+        "total_fresh_buy": float(split_df["Fresh Buy Cost"].sum()),
+    }
+    return split_df, stock_summary
+
+
+def build_stock_split_excel(split_df: pd.DataFrame, meta: dict) -> io.BytesIO:
+    wb = openpyxl.Workbook()
+    font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_data = Font(name="Calibri", size=10, color="000000")
+    font_bold = Font(name="Calibri", size=11, bold=True, color="1F4E78")
+    fill_hdr = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    thin = Side(style="thin", color="BFBFBF")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    def write_sheet(ws, title_text, df_sub):
+        ws.cell(row=1, column=1, value=title_text).font = font_bold
+        ws.row_dimensions[1].height = 24
+        cols = list(df_sub.columns)
+        for ci, col_name in enumerate(cols, start=1):
+            c = ws.cell(row=3, column=ci, value=col_name)
+            c.font = font_hdr
+            c.fill = fill_hdr
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border = bdr
+        ws.row_dimensions[3].height = 22
+        for ri, (_, r) in enumerate(df_sub.iterrows(), start=4):
+            for ci, col_name in enumerate(cols, start=1):
+                c = ws.cell(row=ri, column=ci, value=r[col_name])
+                c.font = font_data
+                c.border = bdr
+                if isinstance(r[col_name], (int, float)):
+                    c.number_format = "#,##0.##"
+                    c.alignment = Alignment(horizontal="right")
+        for ci in range(1, len(cols) + 1):
+            ws.column_dimensions[get_column_letter(ci)].width = 38 if cols[ci - 1] == "Sub Material" else 18
+        ws.freeze_panes = "A4"
+
+    ws1 = wb.active
+    ws1.title = "Full_Stock_Split"
+    write_sheet(ws1, f"STORE STOCK VS. PROCUREMENT SPLIT — Annexure {meta.get('annexure_no', '')} ({meta.get('customer', '')})", split_df)
+
+    issue_df = split_df[split_df["Issue from Store"] > 0][
+        ["Main Material", "Sub Material", "Bin / Rack", "Required QTY", "Available Stock", "Issue from Store", "Stock Left After", "Cash Saved (Store)"]
+    ]
+    write_sheet(wb.create_sheet("Store_Issue_Slip"), f"STORE MATERIAL ISSUE SLIP — Annexure {meta.get('annexure_no', '')}", issue_df)
+
+    buy_df = split_df[split_df["Shortfall to Buy"] > 0][
+        ["Main Material", "Sub Material", "Required QTY", "Issue from Store", "Shortfall to Buy", "Net Purchase Unit", "Fresh Buy Cost"]
+    ]
+    write_sheet(wb.create_sheet("Purchase_Indent_ToBuy"), f"PURCHASE INDENT (SHORTFALL TO BUY) — Annexure {meta.get('annexure_no', '')}", buy_df)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
+
+
 def get_next_revision(annexure_no: str, history: list) -> int:
     revs = [int(h.get("revision", 0)) for h in history if str(h.get("annexure_no", "")).strip() == str(annexure_no).strip()]
     return (max(revs) + 1) if revs else 0
@@ -788,6 +952,222 @@ def filter_bom_sources(all_sources: dict, only_bom_named: bool = True) -> dict:
             for lbl, v in entries:
                 filtered[lbl] = v
     return filtered
+
+
+# ============================================================
+# 💬 WHATSAPP / RAW TEXT INQUIRY PARSER ENGINE
+# ============================================================
+WA_UNIT_PATTERN = r"(?:nos\.?|no\.?|pcs\.?|pce\.?|pieces?|pkts?\.?|packets?|packs?|coils?|mtrs?\.?|meters?|m|lots?|sets?|rolls?|boxes?|box|ea|each|units?)"
+
+
+def infer_main_material(desc: str) -> str:
+    u = str(desc).upper()
+    if any(k in u for k in ("GLAND", "PG-", "PG ", "PG11", "PG13", "CBW", "CIW")):
+        return "CABLE GLANDS"
+    if any(k in u for k in ("REDUCER", "ADAPTOR", "ADAPTER")):
+        return "REDUCER - ADAPTOR"
+    if any(k in u for k in ("BLIND", "STOPPING PLUG", "PLUG")):
+        return "BLINDS"
+    if any(k in u for k in ("HOOD", "SHROUD")):
+        return "RUBBER HOODS"
+    if any(k in u for k in ("LUG", "RING TERMINAL", "FORK", "EARTH RING", "ET 20", "ET20")):
+        return "LUGS & EARTHING"
+    if any(k in u for k in ("FERRULE", "TAG", "LABEL")):
+        return "FERRULES & LABELS"
+    if "SLEEVE" in u:
+        return "SLEEVES"
+    if any(k in u for k in ("TIE", "CABLE TIE")):
+        return "CABLE TIE"
+    if "TAPE" in u:
+        return "MISCELLANEOUS"
+    return "WHATSAPP INQUIRY"
+
+
+def parse_whatsapp_inquiry(raw_text: str) -> pd.DataFrame:
+    """
+    Converts unstructured WhatsApp / Email sundry lists into a standard BOM DataFrame.
+    Handles leading qty ('25 nos M20 gland'), trailing qty ('M20 gland - 25 nos'),
+    parenthesized qty ('Tie 300mm (5 pkt)'), 'Lot' items, commas, semicolons & timestamps.
+    """
+    if not raw_text or not raw_text.strip():
+        return pd.DataFrame(columns=["main_material", "sub_material", "qty", "source"])
+
+    raw_lines = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Strip WhatsApp timestamp/sender prefix: "[10:45 AM] Rajesh: "
+        line = re.sub(r"^\[?[\d/\-.,:\s]+(?:AM|PM|am|pm)?\]?\s*(?:-\s*)?[^:\n]{1,35}:\s+", "", line)
+        # Skip greetings/headers with no numbers
+        if re.match(r"^(?:hi|hello|dear|sir|madam|please|pls|kindly|urgent|thanks|thank you|regards|send quote|quote for)\b", line, re.I) and not re.search(r"\d", line):
+            continue
+        for part in re.split(r"[;]+", line):
+            part = part.strip()
+            if not part:
+                continue
+            comma_parts = [p.strip() for p in part.split(",") if p.strip()]
+            if len(comma_parts) > 1 and sum(
+                1 for p in comma_parts
+                if re.search(rf"(?:^\d+\s*{WA_UNIT_PATTERN}?\b|\b\d+\s*{WA_UNIT_PATTERN}$|[-:=]\s*\d+\s*{WA_UNIT_PATTERN}?$)", p, re.I)
+            ) >= 2:
+                raw_lines.extend(comma_parts)
+            else:
+                raw_lines.append(part)
+
+    items = []
+    for idx, line in enumerate(raw_lines, start=1):
+        clean = re.sub(r"^\s*(?:[•\-\*•►▪]+|\(?\d+[\.\)]\s+)", "", line).strip()
+        if not clean:
+            continue
+
+        qty, desc = None, clean
+        m_trail_sep = re.search(rf"^(.*?)\s*[-:=–—]+\s*(\d+(?:\.\d+)?)\s*{WA_UNIT_PATTERN}?\s*$", clean, re.I)
+        m_trail_par = re.search(rf"^(.*?)\s*\(\s*(?:qty[:\s]*)?(\d+(?:\.\d+)?)\s*{WA_UNIT_PATTERN}?\s*\)\s*$", clean, re.I)
+        m_trail_unit = re.search(rf"^(.*?)\s+(\d+(?:\.\d+)?)\s*{WA_UNIT_PATTERN}\s*$", clean, re.I)
+        m_lead_unit = re.search(rf"^(\d+(?:\.\d+)?)\s*(?:{WA_UNIT_PATTERN}|x|\*)\s+(?:of\s+)?(.+)$", clean, re.I)
+        m_lead_bare = re.search(r"^(\d+(?:\.\d+)?)\s+([A-Za-z].+)$", clean)
+        m_lot = re.search(r"^(.*?)\s*[-:=–—]?\s*\b(lot|set|lump\s*sum|ls)\b\s*$", clean, re.I)
+
+        if m_trail_sep and m_trail_sep.group(1).strip():
+            desc, qty = m_trail_sep.group(1).strip(), float(m_trail_sep.group(2))
+        elif m_trail_par and m_trail_par.group(1).strip() and not re.search(r"ties\s*/\s*pack", clean, re.I):
+            desc, qty = m_trail_par.group(1).strip(), float(m_trail_par.group(2))
+        elif m_trail_unit and m_trail_unit.group(1).strip():
+            desc, qty = m_trail_unit.group(1).strip(), float(m_trail_unit.group(2))
+        elif m_lead_unit and m_lead_unit.group(2).strip():
+            qty, desc = float(m_lead_unit.group(1)), m_lead_unit.group(2).strip()
+        elif m_lead_bare and not re.match(r"^(?:c|p|mm|sq|core)\b", m_lead_bare.group(2), re.I):
+            qty, desc = float(m_lead_bare.group(1)), m_lead_bare.group(2).strip()
+        elif m_lot and m_lot.group(1).strip():
+            desc, qty = m_lot.group(1).strip(), 1.0
+        else:
+            qty, desc = 1.0, clean
+
+        desc = re.sub(r"[\-:=,\s]+$", "", desc).strip()
+        if desc and qty is not None:
+            items.append(
+                {
+                    "main_material": infer_main_material(desc),
+                    "sub_material": desc,
+                    "qty": qty,
+                    "source": f"WhatsApp Inquiry (Line {idx})",
+                }
+            )
+    return pd.DataFrame(items, columns=["main_material", "sub_material", "qty", "source"])
+
+
+# ============================================================
+# 🛡️ AUTOMATED BOM ENGINEERING SANITY AUDIT ENGINE
+# ============================================================
+def run_bom_sanity_audit(bom_df: pd.DataFrame, calc_df: pd.DataFrame = None, excluded_count: int = 0) -> pd.DataFrame:
+    findings = []
+    if bom_df is None or bom_df.empty:
+        return pd.DataFrame(columns=["Severity", "Check", "Details", "Recommended Action"])
+
+    df = bom_df.copy()
+    df["_text"] = (df["main_material"].fillna("").astype(str) + " " + df["sub_material"].fillna("").astype(str)).str.upper()
+    df["qty"] = pd.to_numeric(df["qty"], errors="coerce").fillna(0.0)
+
+    # 1. Companion Accessories: Power DC Glands vs Rubber Hoods & Brass Earth Rings
+    dc_glands = df[df["_text"].str.contains(r"DOUBLE\s*COMPRESSION|DC\s*GLAND|CBW\d|CIW\d", regex=True)]
+    hoods_sep = df[df["_text"].str.contains(r"RUBBER\s*HOOD|SHROUD", regex=True) & ~df["_text"].str.contains(r"GLAND", regex=True)]
+    hoods_in_desc = dc_glands["_text"].str.contains(r"WITH.*HOOD|RUBBER\s*HOOD", regex=True).any()
+    earth_rings = df[df["_text"].str.contains(r"EARTH\s*RING|ET\s*\d+", regex=True)]
+
+    tot_dc = float(dc_glands["qty"].sum())
+    tot_hood = float(hoods_sep["qty"].sum())
+    tot_et = float(earth_rings["qty"].sum())
+
+    if tot_dc > 0 and tot_hood == 0 and not hoods_in_desc:
+        findings.append({
+            "Severity": "🟠 Warning",
+            "Check": "Missing Rubber Hoods",
+            "Details": f"Found {tot_dc:g} Double Compression / Power Glands, but 0 Rubber Hoods (and glands don't specify 'with hood').",
+            "Recommended Action": "Verify whether PVC/Rubber hoods are included with glands or must be quoted separately.",
+        })
+    elif tot_dc > 0 and tot_hood > 0 and abs(tot_dc - tot_hood) / max(tot_dc, 1) > 0.25:
+        findings.append({
+            "Severity": "🔵 Info",
+            "Check": "Gland vs. Hood Qty Gap",
+            "Details": f"Power Glands = {tot_dc:g} vs. Separate Rubber Hoods = {tot_hood:g}.",
+            "Recommended Action": "Confirm if partial glands already include hoods or if hood qty has a typo.",
+        })
+
+    if tot_dc >= 10 and tot_et == 0:
+        findings.append({
+            "Severity": "🟠 Warning",
+            "Check": "Missing Brass Earth Rings",
+            "Details": f"Found {tot_dc:g} armoured power glands, but 0 Brass Earth Rings (ET20/ET25/etc.).",
+            "Recommended Action": "Check with electrical design if gland earthing tags are needed.",
+        })
+
+    # 2. Outlier / Suspicious Quantities
+    for _, r in df.iterrows():
+        q = float(r["qty"])
+        txt = r["_text"]
+        sub = r["sub_material"]
+        if any(k in txt for k in ("GLAND", "REDUCER", "ADAPTOR", "BLIND", "HOOD")) and q >= 500:
+            findings.append({
+                "Severity": "🔴 High",
+                "Check": "Outlier Hardware QTY",
+                "Details": f"'{sub}' has QTY = {q:g} (>=500 pcs).",
+                "Recommended Action": "Check BOM row for column shift or extra zero.",
+            })
+        elif any(k in txt for k in ("COIL", "100 MTR", "100MTR", "ROLL")) and q >= 25:
+            findings.append({
+                "Severity": "🔴 High",
+                "Check": "Outlier Coil/Roll QTY",
+                "Details": f"'{sub}' has QTY = {q:g} coils/rolls.",
+                "Recommended Action": "Confirm whether meters were entered instead of coil count.",
+            })
+        elif any(k in txt for k in ("LUG", "TERMINAL", "FERRULE")) and q >= 10000:
+            findings.append({
+                "Severity": "🟠 Warning",
+                "Check": "Very High Consumable QTY",
+                "Details": f"'{sub}' has QTY = {q:g}.",
+                "Recommended Action": "Confirm qty & pack conversion before quoting.",
+            })
+
+    # 3. Lot / Printing / Drawing-based Items
+    lot_items = df[df["_text"].str.contains(r"\bLOT\b|CROSS\s*FERRUL|AS\s*PER\s*DRG|PRINTING", regex=True)]
+    if not lot_items.empty:
+        findings.append({
+            "Severity": "🟠 Warning",
+            "Check": "Lump-Sum / Lot Items",
+            "Details": f"{len(lot_items)} item(s) are Lot/Printing/Drawing-based (e.g., '{lot_items.iloc[0]['sub_material'][:55]}').",
+            "Recommended Action": "Confirm lump-sum purchase cost manually rather than per-piece rate.",
+        })
+
+    # 4. Excluded Unmatched Items
+    if excluded_count > 0:
+        findings.append({
+            "Severity": "🔴 High",
+            "Check": "Excluded Unmatched Items",
+            "Details": f"{excluded_count} BOM item(s) are set to 'No (Exclude)' and omitted from the quotation.",
+            "Recommended Action": "Approve close matches or add missing items to Mastersheet to prevent scope gaps.",
+        })
+
+    # 5. Pricing Checks on Included Quotation Items
+    if calc_df is not None and not calc_df.empty:
+        zero_p = calc_df[calc_df["purchase_price"] <= 0]
+        if not zero_p.empty:
+            findings.append({
+                "Severity": "🔴 High",
+                "Check": "Zero-Price Quoted Items",
+                "Details": f"{len(zero_p)} included item(s) have Purchase Price = ₹0.00.",
+                "Recommended Action": "Update prices in the editable table or export a Vendor RFQ.",
+            })
+        high_p = calc_df[calc_df["purchase_price"] >= 15000]
+        for _, hr in high_p.iterrows():
+            findings.append({
+                "Severity": "🟠 Warning",
+                "Check": "Unusually High Unit Rate",
+                "Details": f"'{hr['sub_material']}' has unit Purchase Price = ₹{hr['purchase_price']:,.2f}.",
+                "Recommended Action": "Verify unit rate isn't a total lot/pack price.",
+            })
+
+    return pd.DataFrame(findings, columns=["Severity", "Check", "Details", "Recommended Action"])
 
 
 def read_excel_visible_only(raw_bytes: bytes, fname: str, ignore_hidden: bool = True):
@@ -2266,6 +2646,7 @@ def render_analytics_dashboard(history_list: list, is_manager: bool):
 bootstrap_from_cloud_once()
 
 master_df = load_mastersheet()
+store_stock_df = load_store_stock()
 alias_df = load_aliases()
 history_list = load_history()
 cloud_cfg = load_cloud_config()
@@ -2306,10 +2687,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_quote, tab_master, tab_alias, tab_history, tab_analytics, tab_cloud = st.tabs(
+tab_quote, tab_master, tab_stock, tab_alias, tab_history, tab_analytics, tab_cloud = st.tabs(
     [
         "🚀 Generate Quotation",
         f"🗄️ Mastersheet ({len(master_df)})",
+        f"🏭 Store Stock ({len(store_stock_df)})",
         f"🧠 Alias Memory ({len(alias_df)})",
         f"📜 History & Compare ({len(history_list)})",
         "📈 Analytics",
@@ -2351,11 +2733,45 @@ with tab_quote:
         else:
             col_left, col_right = st.columns([2, 1.15])
             with col_left:
-                uploaded_boms = st.file_uploader(
-                    "Upload one or more BOM files (Excel .xlsx/.xlsm/.xls, CSV, PDF, or Word .docx)",
-                    type=["xlsx", "xlsm", "xls", "csv", "tsv", "txt", "pdf", "docx"],
-                    accept_multiple_files=True,
+                input_mode = st.radio(
+                    "BOM Input Source:",
+                    ["📁 Upload BOM File(s)", "💬 Paste WhatsApp / Raw Text Inquiry"],
+                    horizontal=True,
+                    key="bom_input_mode",
                 )
+                uploaded_boms = []
+                wa_parsed_df = pd.DataFrame()
+                if input_mode.startswith("📁"):
+                    uploaded_boms = st.file_uploader(
+                        "Upload one or more BOM files (Excel .xlsx/.xlsm/.xls, CSV, PDF, or Word .docx)",
+                        type=["xlsx", "xlsm", "xls", "csv", "tsv", "txt", "pdf", "docx"],
+                        accept_multiple_files=True,
+                    )
+                else:
+                    wa_raw = st.text_area(
+                        "Paste WhatsApp / Email Requirement List:",
+                        height=135,
+                        placeholder="Example:\n25 nos M20 DC gland, 300 pin lug 2.5sqmm, 5 pkt cable tie 300mm\n1. REDUCER M32(M) X M20(F) - 15 nos\n2. SLEEVE 3.2 MM DIA 1 COIL - 100 MTR (2 coils)",
+                        key="wa_raw_text_in",
+                    )
+                    if wa_raw.strip():
+                        wa_parsed_df = parse_whatsapp_inquiry(wa_raw)
+                        if not wa_parsed_df.empty:
+                            with st.expander(f"✏️ Parsed {len(wa_parsed_df)} Inquiry Item(s) — Verify/Edit Before Matching", expanded=False):
+                                wa_parsed_df = st.data_editor(
+                                    wa_parsed_df,
+                                    num_rows="dynamic",
+                                    width="stretch",
+                                    hide_index=True,
+                                    key="wa_parsed_editor",
+                                )
+                            # Clean up manually added / blank cells so downstream matching never sees None
+                            wa_parsed_df = wa_parsed_df.copy()
+                            wa_parsed_df["main_material"] = wa_parsed_df["main_material"].fillna("").astype(str).str.strip().replace("", "WHATSAPP INQUIRY")
+                            wa_parsed_df["sub_material"] = wa_parsed_df["sub_material"].fillna("").astype(str).str.strip()
+                            wa_parsed_df["qty"] = pd.to_numeric(wa_parsed_df["qty"], errors="coerce").fillna(0.0)
+                            wa_parsed_df["source"] = wa_parsed_df["source"].fillna("").astype(str).replace("", "WhatsApp Inquiry (manual row)")
+                            wa_parsed_df = wa_parsed_df[wa_parsed_df["sub_material"] != ""].reset_index(drop=True)
             with col_right:
                 ignore_hidden = st.checkbox("Ignore hidden Excel rows & sheets", value=True)
                 use_alias_memory = st.checkbox("Use Auto-Learning Alias Memory", value=True)
@@ -2366,10 +2782,16 @@ with tab_quote:
                 with c_o2:
                     skip_zero_qty = st.checkbox("Skip 0 / NA qty", value=True)
 
-            if uploaded_boms:
+            if uploaded_boms or not wa_parsed_df.empty:
                 all_sources = {}
                 total_hidden_rows = 0
                 total_hidden_sheets = 0
+
+                if not wa_parsed_df.empty:
+                    all_sources["💬 WhatsApp / Raw Text Inquiry"] = (
+                        wa_parsed_df,
+                        {"project": "", "customer": "", "location": "", "job_no": ""},
+                    )
 
                 for f in uploaded_boms:
                     parsed_map, h_rows, h_sheets = read_any_bom_file(f, ignore_hidden=ignore_hidden)
@@ -2384,7 +2806,7 @@ with tab_quote:
                 if ignore_hidden and (total_hidden_rows > 0 or total_hidden_sheets > 0):
                     st.success(f"🧹 Automatically skipped **{total_hidden_rows} hidden row(s)** and **{total_hidden_sheets} hidden sheet(s)**.")
 
-                if only_bom_named:
+                if only_bom_named and uploaded_boms:
                     all_sources = filter_bom_sources(all_sources, only_bom_named=True)
 
                 if not all_sources:
@@ -3142,6 +3564,75 @@ with tab_quote:
             ] + excluded_rows
             audit_df = pd.DataFrame(audit_records)
 
+            # ========================================================
+            # 🛡️ AUTOMATED BOM ENGINEERING SANITY AUDIT
+            # ========================================================
+            audit_source_df = bom_combined if (not loaded_rev and "bom_combined" in locals()) else edited_items
+            sanity_df = run_bom_sanity_audit(audit_source_df, calc_df=calc_df, excluded_count=len(excluded_rows))
+            high_issues = int((sanity_df["Severity"] == "🔴 High").sum()) if not sanity_df.empty else 0
+
+            with st.expander(
+                f"🛡️ Automated BOM Engineering Sanity Audit ({len(sanity_df)} flag(s) | {high_issues} High Priority)",
+                expanded=(high_issues > 0),
+            ):
+                if sanity_df.empty:
+                    st.success("✅ **All Engineering & Commercial Sanity Checks Passed!** No missing companion accessories, outlier quantities, or ₹0 pricing gaps detected.")
+                else:
+                    if high_issues > 0:
+                        st.error(f"🚨 Found **{high_issues} High-Priority issue(s)** to resolve before sending this quotation.")
+                    else:
+                        st.info(f"ℹ️ Found **{len(sanity_df)} advisory warning(s)** to double-check.")
+                    st.dataframe(sanity_df, width="stretch", hide_index=True)
+
+            # ========================================================
+            # 🏭 LIVE STORE STOCK CHECK (IN-STOCK VS. TO-BUY SPLIT)
+            # ========================================================
+            split_df, stock_sum = compute_stock_split(calc_df, store_stock_df)
+            with st.expander(
+                f"🏭 Live Store Stock Check (🟢 {stock_sum['full_stock_items']} Full | 🟡 {stock_sum['partial_stock_items']} Partial | 🔴 {stock_sum['buy_full_items']} Buy)",
+                expanded=False,
+            ):
+                if store_stock_df.empty:
+                    st.info("No store inventory entered yet. Add your stock quantities in the **🏭 Store Stock** tab to split In-Stock vs. To-Buy automatically.")
+                else:
+                    sk1, sk2, sk3, sk4 = st.columns(4)
+                    sk1.metric("🟢 Ready in Store", stock_sum["full_stock_items"])
+                    sk2.metric("🟡 Partial Stock", stock_sum["partial_stock_items"])
+                    sk3.metric("🔴 Need to Purchase", stock_sum["buy_full_items"])
+                    if is_manager:
+                        sk4.metric("💰 Cash Saved by Store Stock", f"₹ {stock_sum['total_cash_saved']:,.2f}", delta=f"Fresh Buy: ₹{stock_sum['total_fresh_buy']:,.2f}", delta_color="off")
+                    else:
+                        sk4.metric("Cash Saved", "🔒 Manager Only")
+
+                    disp_cols = list(split_df.columns) if is_manager else [c for c in split_df.columns if c not in ("Net Purchase Unit", "Cash Saved (Store)", "Fresh Buy Cost")]
+                    st.dataframe(split_df[disp_cols], width="stretch", hide_index=True)
+
+                    sc1, sc2 = st.columns(2)
+                    with sc1:
+                        st.download_button(
+                            "⬇️ Download Store Issue Slip & Purchase Indent (.xlsx)",
+                            data=build_stock_split_excel(split_df, quote_meta),
+                            file_name=f"Stock_Split_{quote_meta['annexure_no']}_Rev{int(revision_no)}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                        )
+                    with sc2:
+                        if is_manager and (split_df["Issue from Store"].sum() > 0):
+                            if st.button("📦 Confirm Order & Deduct Issued Qty from Live Store Stock", width="stretch"):
+                                upd_st = store_stock_df.copy()
+                                upd_st["_k"] = upd_st["sub_material"].apply(strict_alnum_key)
+                                today_str = date.today().strftime("%Y-%m-%d")
+                                for _, sr in split_df[split_df["Issue from Store"] > 0].iterrows():
+                                    sk = strict_alnum_key(sr["Sub Material"])
+                                    mask = upd_st["_k"] == sk
+                                    if mask.any():
+                                        idx0 = upd_st[mask].index[0]
+                                        upd_st.at[idx0, "available_qty"] = max(0.0, float(upd_st.at[idx0, "available_qty"]) - float(sr["Issue from Store"]))
+                                        upd_st.at[idx0, "last_updated"] = today_str
+                                save_store_stock(upd_st.drop(columns=["_k"]))
+                                st.success("✅ Deducted issued quantities from Live Store Stock!")
+                                st.rerun()
+
             st.markdown("### 📥 Download Quotations")
             internal_xl = build_internal_quotation_excel(calc_df, quote_meta, summary, profit_pct, default_make, audit_df)
             customer_xl = build_customer_quotation_excel(calc_df, quote_meta, summary, default_make, logo_bytes=logo_bytes)
@@ -3540,6 +4031,7 @@ with tab_cloud:
                     push_df_to_gsheet(load_mastersheet(), "Mastersheet", cfg_now)
                     push_df_to_gsheet(load_aliases(), "Alias_Memory", cfg_now)
                     push_history_to_gsheet(load_history(), cfg_now)
+                    push_df_to_gsheet(load_store_stock(), "Store_Stock", cfg_now)
                     st.success("✅ Pushed Mastersheet, Alias Memory, and Quotation History to Google Sheets!")
                 except Exception as e:
                     st.error(f"Push failed: {e}")
@@ -3556,6 +4048,9 @@ with tab_cloud:
                     h_cloud = pull_history_from_gsheet(cfg_now)
                     if h_cloud:
                         save_history(h_cloud, sync_cloud=False)
+                    s_cloud = pull_df_from_gsheet("Store_Stock", STOCK_COLS, cfg_now)
+                    if not s_cloud.empty:
+                        save_store_stock(s_cloud, sync_cloud=False)
                     st.success("✅ Pulled latest live data from Google Sheets!")
                     st.rerun()
                 except Exception as e:
@@ -3573,3 +4068,62 @@ with tab_cloud:
 # ============================================================
 with tab_analytics:
     render_analytics_dashboard(history_list, is_manager=is_manager)
+
+
+# ============================================================
+# TAB 7: LIVE STORE STOCK INVENTORY MANAGER
+# ============================================================
+with tab_stock:
+    st.subheader("🏭 Live Store Stock Database (In-Stock Inventory)")
+    st.caption("Maintain available store quantities & bin locations. Automatically cross-checked against every uploaded BOM in Tab 1.")
+
+    if st.button("📥 Seed Empty Stock List from Mastersheet Items", disabled=(not is_manager)):
+        existing_keys = set(store_stock_df["sub_material"].apply(strict_alnum_key)) if not store_stock_df.empty else set()
+        new_rows = [
+            {"main_material": r["main_material"], "sub_material": r["sub_material"], "available_qty": 0.0, "bin_location": "", "last_updated": date.today().strftime("%Y-%m-%d")}
+            for _, r in master_df.iterrows()
+            if strict_alnum_key(r["sub_material"]) not in existing_keys
+        ]
+        if new_rows:
+            save_store_stock(pd.concat([store_stock_df, pd.DataFrame(new_rows)], ignore_index=True))
+            st.success(f"✅ Added {len(new_rows)} Mastersheet item(s) to Store Stock with Qty 0. Update counts below!")
+            st.rerun()
+        else:
+            st.info("All Mastersheet items are already present in Store Stock.")
+
+    st_search = st.text_input("🔎 Filter Stock by Material or Bin:", key="stock_search_in")
+    if st_search.strip():
+        s_mask = (
+            store_stock_df["main_material"].str.contains(st_search, case=False, na=False)
+            | store_stock_df["sub_material"].str.contains(st_search, case=False, na=False)
+            | store_stock_df["bin_location"].str.contains(st_search, case=False, na=False)
+        )
+        st.dataframe(store_stock_df[s_mask], width="stretch", hide_index=True)
+    else:
+        edited_stock = st.data_editor(
+            store_stock_df,
+            num_rows="dynamic",
+            width="stretch",
+            key="stock_data_editor",
+            column_config={
+                "main_material": st.column_config.TextColumn("Main Material", required=True),
+                "sub_material": st.column_config.TextColumn("Sub Material", required=True, width="large"),
+                "available_qty": st.column_config.NumberColumn("Available Stock QTY", min_value=0.0, format="%.2f"),
+                "bin_location": st.column_config.TextColumn("Bin / Rack"),
+                "last_updated": st.column_config.TextColumn("Updated Date"),
+            },
+        )
+        if st.button("💾 Save Store Stock Changes", type="primary"):
+            save_store_stock(edited_stock)
+            st.success("✅ Store Stock saved and synced!")
+            st.rerun()
+
+    up_st = st.file_uploader("Bulk Import Store Stock (CSV / Excel with sub_material & available_qty)", type=["csv", "xlsx", "xls"], key="stock_bulk_up")
+    if up_st and st.button("📤 Import Stock Sheet"):
+        try:
+            in_st = pd.read_csv(up_st, encoding="utf-8-sig") if up_st.name.lower().endswith(".csv") else pd.read_excel(up_st)
+            save_store_stock(clean_stock_df(in_st))
+            st.success("✅ Store Stock imported successfully!")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Import failed: {e}")
