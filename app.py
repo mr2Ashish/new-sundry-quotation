@@ -40,6 +40,12 @@ try:
 except ImportError:
     HAS_GSPREAD = False
 
+try:
+    import qrcode
+    HAS_QRCODE = True
+except ImportError:
+    HAS_QRCODE = False
+
 
 # ============================================================
 # PAGE CONFIG, CONSTANTS & CSS
@@ -58,6 +64,8 @@ CLOUD_CFG_FILE = "gsheet_config.json"
 LOGO_FILE = "company_logo.png"
 STOCK_FILE = "store_stock_db.csv"
 STOCK_COLS = ["main_material", "sub_material", "available_qty", "bin_location", "last_updated"]
+AUDIT_LOG_FILE = "audit_log.csv"
+AUDIT_LOG_COLS = ["timestamp", "user", "module", "action", "item_or_ref", "old_value", "new_value", "details"]
 
 MASTER_COLS = ["main_material", "sub_material", "purchase_price", "discount", "pack_size", "last_updated"]
 ALIAS_COLS = ["bom_strict_key", "bom_sample_name", "master_strict_key", "master_sub_material", "created_at"]
@@ -456,9 +464,126 @@ def bootstrap_from_cloud_once():
             s_cloud = pull_df_from_gsheet("Store_Stock", STOCK_COLS, cfg)
             if not s_cloud.empty:
                 save_store_stock(s_cloud, sync_cloud=False)
+            al_cloud = pull_df_from_gsheet("Audit_Log", AUDIT_LOG_COLS, cfg)
+            if not al_cloud.empty:
+                al_cloud[AUDIT_LOG_COLS].iloc[::-1].to_csv(AUDIT_LOG_FILE, index=False, encoding="utf-8-sig")
         except Exception:
             pass
     st.session_state["_cloud_bootstrapped"] = True
+
+
+# ============================================================
+# 🕵️ IMMUTABLE CHANGE & PRICE AUDIT LOG ENGINE
+# ============================================================
+def get_current_actor() -> str:
+    if st.session_state.get("is_manager"):
+        return st.session_state.get("approver_name") or "Manager"
+    return "Sales / Estimation User"
+
+
+def load_audit_log() -> pd.DataFrame:
+    if os.path.exists(AUDIT_LOG_FILE):
+        try:
+            df = pd.read_csv(AUDIT_LOG_FILE, encoding="utf-8-sig")
+            for c in AUDIT_LOG_COLS:
+                if c not in df.columns:
+                    df[c] = ""
+            return df[AUDIT_LOG_COLS].fillna("").astype(str)
+        except Exception:
+            pass
+    return pd.DataFrame(columns=AUDIT_LOG_COLS)
+
+
+def append_audit_log(entries: list, sync_cloud: bool = True) -> None:
+    """Append-only audit logger. Never overwrites or deletes historical rows."""
+    if not entries:
+        return
+    clean_rows = [{c: str(e.get(c, "")) for c in AUDIT_LOG_COLS} for e in entries]
+    new_df = pd.DataFrame(clean_rows, columns=AUDIT_LOG_COLS)
+    existing = load_audit_log()
+    pd.concat([new_df, existing], ignore_index=True).to_csv(AUDIT_LOG_FILE, index=False, encoding="utf-8-sig")
+
+    if sync_cloud:
+        cfg = load_cloud_config()
+        if cfg.get("enabled") and cfg.get("auto_sync") and HAS_GSPREAD:
+            try:
+                sh = get_gsheet_spreadsheet(cfg)
+                ws = get_or_create_worksheet(sh, "Audit_Log", AUDIT_LOG_COLS)
+                rows_to_append = [[r[c] for c in AUDIT_LOG_COLS] for r in clean_rows]
+                ws.append_rows(rows_to_append, value_input_option="USER_ENTERED")
+            except Exception as e:
+                st.toast(f"Cloud sync warning (Audit_Log): {e}", icon="⚠️")
+
+
+def log_audit_event(module: str, action: str, item_or_ref: str, old_value: str = "-", new_value: str = "-", details: str = "") -> None:
+    append_audit_log(
+        [
+            {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "user": get_current_actor(),
+                "module": module,
+                "action": action,
+                "item_or_ref": item_or_ref,
+                "old_value": old_value,
+                "new_value": new_value,
+                "details": details,
+            }
+        ]
+    )
+
+
+def diff_mastersheet_for_audit(old_df: pd.DataFrame, new_df: pd.DataFrame, reason: str = "Mastersheet Save") -> list:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    actor = get_current_actor()
+
+    def _to_map(df):
+        out = {}
+        if df is not None and not df.empty:
+            for _, r in df.iterrows():
+                out[strict_alnum_key(r["sub_material"])] = {
+                    "main": str(r.get("main_material", "")),
+                    "sub": str(r.get("sub_material", "")),
+                    "price": float(r.get("purchase_price", 0.0)),
+                    "disc": float(r.get("discount", 0.0)),
+                    "pack": float(r.get("pack_size", 1.0)),
+                }
+        return out
+
+    old_map, new_map = _to_map(old_df), _to_map(new_df)
+    entries = []
+
+    for k, nv in new_map.items():
+        if k not in old_map:
+            entries.append({
+                "timestamp": now_str, "user": actor, "module": "Mastersheet", "action": "ADDED",
+                "item_or_ref": nv["sub"], "old_value": "-",
+                "new_value": f"Rate={nv['price']:,.2f} | Disc={nv['disc']:g}% | MOQ={nv['pack']:g}",
+                "details": f"{reason} (Group: {nv['main']})",
+            })
+        else:
+            ov = old_map[k]
+            c_old, c_new = [], []
+            if abs(nv["price"] - ov["price"]) > 1e-6:
+                c_old.append(f"Rate={ov['price']:,.2f}"); c_new.append(f"Rate={nv['price']:,.2f}")
+            if abs(nv["disc"] - ov["disc"]) > 1e-6:
+                c_old.append(f"Disc={ov['disc']:g}%"); c_new.append(f"Disc={nv['disc']:g}%")
+            if abs(nv["pack"] - ov["pack"]) > 1e-6:
+                c_old.append(f"MOQ={ov['pack']:g}"); c_new.append(f"MOQ={nv['pack']:g}")
+            if c_old:
+                entries.append({
+                    "timestamp": now_str, "user": actor, "module": "Mastersheet", "action": "PRICE_UPDATED",
+                    "item_or_ref": nv["sub"], "old_value": " | ".join(c_old),
+                    "new_value": " | ".join(c_new), "details": reason,
+                })
+
+    for k, ov in old_map.items():
+        if k not in new_map:
+            entries.append({
+                "timestamp": now_str, "user": actor, "module": "Mastersheet", "action": "DELETED",
+                "item_or_ref": ov["sub"], "old_value": f"Rate={ov['price']:,.2f} | Disc={ov['disc']:g}%",
+                "new_value": "REMOVED", "details": reason,
+            })
+    return entries
 
 
 # ============================================================
@@ -521,7 +646,7 @@ def load_mastersheet() -> pd.DataFrame:
     return starter
 
 
-def save_mastersheet(df: pd.DataFrame, sync_cloud: bool = True, auto_stamp: bool = True) -> None:
+def save_mastersheet(df: pd.DataFrame, sync_cloud: bool = True, auto_stamp: bool = True, audit_reason: str = "Mastersheet Edit") -> None:
     cleaned = clean_master_df(df)
     if auto_stamp:
         today_str = date.today().strftime("%Y-%m-%d")
@@ -552,6 +677,15 @@ def save_mastersheet(df: pd.DataFrame, sync_cloud: bool = True, auto_stamp: bool
                 else:
                     new_dates.append(cur_dt if cur_dt else dt_old)
         cleaned["last_updated"] = new_dates
+
+    if sync_cloud and os.path.exists(DB_FILE):
+        try:
+            prev_df = clean_master_df(pd.read_csv(DB_FILE, encoding="utf-8-sig"))
+            audit_rows = diff_mastersheet_for_audit(prev_df, cleaned, reason=audit_reason)
+            if audit_rows:
+                append_audit_log(audit_rows, sync_cloud=True)
+        except Exception:
+            pass
 
     cleaned.to_csv(DB_FILE, index=False, encoding="utf-8-sig")
     if sync_cloud:
@@ -1721,7 +1855,9 @@ def build_internal_quotation_excel(
             c9.alignment = Alignment(horizontal="right", vertical="center")
 
             # Actual Discounted Purchase Cost paid to vendor: QTY * Purchase * (1 - Discount/100)
-            c13 = ws.cell(row=r, column=13, value=f"=D{r}*I{r}*(1-F{r}/100)")
+            p_qty_val = float(item.get("purchase_qty", item["qty"]))
+            c13_formula = f"=D{r}*I{r}*(1-F{r}/100)" if abs(p_qty_val - float(item["qty"])) < 1e-6 else f"={p_qty_val}*I{r}*(1-F{r}/100)"
+            c13 = ws.cell(row=r, column=13, value=c13_formula)
             c13.number_format = "#,##0.00"
             c13.alignment = Alignment(horizontal="right", vertical="center")
 
@@ -2484,6 +2620,395 @@ def build_comparison_pdf(diff_df: pd.DataFrame, comp_meta: dict, logo_bytes: byt
 
 
 # ============================================================
+# 📉 QUOTED VS. ACTUAL PURCHASE VARIANCE AUDITOR ENGINE
+# ============================================================
+def parse_supplier_invoice_file(uploaded_file) -> pd.DataFrame:
+    """Reads a supplier bill/invoice (.xlsx/.xlsm/.xls/.csv) into standard actuals columns."""
+    fname = uploaded_file.name
+    ext = os.path.splitext(fname)[1].lower()
+    raw = uploaded_file.getvalue()
+    df_raw = None
+
+    if ext in (".xlsx", ".xlsm", ".xls"):
+        eng = "xlrd" if ext == ".xls" else "openpyxl"
+        df_raw = pd.read_excel(io.BytesIO(raw), header=None, engine=eng)
+    elif ext in (".csv", ".tsv", ".txt"):
+        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                df_raw = pd.read_csv(io.BytesIO(raw), header=None, encoding=enc, sep=None, engine="python", on_bad_lines="skip")
+                break
+            except Exception:
+                continue
+
+    if df_raw is None or df_raw.empty:
+        return pd.DataFrame(columns=["sub_material", "actual_qty", "actual_net_unit_rate", "vendor_name", "invoice_no"])
+
+    header_idx, cmap = None, {}
+    for idx, row in df_raw.iterrows():
+        vals = [str(v).strip().lower() for v in row.tolist()]
+        d_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["description", "sub_material", "sub material", "item", "particular", "material"])), None)
+        r_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["net rate", "actual rate", "unit rate", "rate", "price", "cost"])), None)
+        t_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["amount", "total", "value"])), None)
+        if d_col is not None and (r_col is not None or t_col is not None):
+            header_idx = idx
+            q_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["qty", "quantity", "nos"])), None)
+            disc_col = next((i for i, v in enumerate(vals) if "disc" in v), None)
+            v_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["vendor", "supplier", "party"])), None)
+            inv_col = next((i for i, v in enumerate(vals) if any(k in v for k in ["invoice", "bill", "inv no"])), None)
+            cmap = {"desc": d_col, "qty": q_col, "rate": r_col, "total": t_col, "disc": disc_col, "vendor": v_col, "inv": inv_col}
+            break
+
+    if header_idx is None:
+        return pd.DataFrame(columns=["sub_material", "actual_qty", "actual_net_unit_rate", "vendor_name", "invoice_no"])
+
+    out = []
+    for idx in range(header_idx + 1, len(df_raw)):
+        row = df_raw.iloc[idx]
+        desc = "" if pd.isna(row.iloc[cmap["desc"]]) else str(row.iloc[cmap["desc"]]).strip()
+        if not desc or desc.upper() in ("TOTAL", "GRAND TOTAL", "SUBTOTAL"):
+            continue
+        qty = extract_qty(row.iloc[cmap["qty"]]) if cmap["qty"] is not None else 1.0
+        rate = extract_qty(row.iloc[cmap["rate"]]) if cmap["rate"] is not None else 0.0
+        disc = extract_qty(row.iloc[cmap["disc"]]) if cmap["disc"] is not None else 0.0
+        tot = extract_qty(row.iloc[cmap["total"]]) if cmap["total"] is not None else 0.0
+
+        if rate > 0 and disc > 0:
+            net_unit = rate * (1.0 - disc / 100.0)
+        elif rate > 0:
+            net_unit = rate
+        elif tot > 0 and qty > 0:
+            net_unit = tot / qty
+        else:
+            net_unit = 0.0
+
+        vendor = "" if (cmap["vendor"] is None or pd.isna(row.iloc[cmap["vendor"]])) else str(row.iloc[cmap["vendor"]]).strip()
+        inv_no = "" if (cmap["inv"] is None or pd.isna(row.iloc[cmap["inv"]])) else str(row.iloc[cmap["inv"]]).strip()
+        out.append({
+            "sub_material": desc,
+            "actual_qty": qty if qty > 0 else 1.0,
+            "actual_net_unit_rate": round(net_unit, 4),
+            "vendor_name": vendor,
+            "invoice_no": inv_no or fname,
+        })
+    return pd.DataFrame(out)
+
+
+def compute_purchase_variance(quoted_calc_df: pd.DataFrame, actual_df: pd.DataFrame, basic_quoted_total: float):
+    rows = []
+    for idx, r in quoted_calc_df.iterrows():
+        q_qty = float(r.get("purchase_qty", r.get("qty", 0.0)))
+        est_unit = float(r.get("Net Purchase Unit", 0.0))
+        est_total = float(r.get("Total Purchase", q_qty * est_unit))
+        sell_total = float(r.get("Total Amnt", 0.0))
+
+        act_row = actual_df.iloc[idx]
+        act_qty = float(pd.to_numeric(act_row.get("actual_qty", q_qty), errors="coerce") or 0.0)
+        act_unit = float(pd.to_numeric(act_row.get("actual_net_unit_rate", est_unit), errors="coerce") or 0.0)
+        act_total = act_qty * act_unit
+
+        cost_var = act_total - est_total
+        var_pct = (cost_var / est_total * 100.0) if est_total > 0 else 0.0
+        est_profit = sell_total - est_total
+        real_profit = sell_total - act_total
+        status = "⚪ On Budget" if abs(cost_var) < 1e-2 else ("🟢 Saved" if cost_var < 0 else "🔴 Overrun")
+
+        rows.append({
+            "Status": status,
+            "Main Material": r["main_material"],
+            "Sub Material": r["sub_material"],
+            "Est. QTY": q_qty,
+            "Actual QTY": act_qty,
+            "Est. Net Unit ₹": round(est_unit, 2),
+            "Actual Paid Unit ₹": round(act_unit, 2),
+            "Est. Purchase ₹": round(est_total, 2),
+            "Actual Paid ₹": round(act_total, 2),
+            "Cost Variance ₹": round(cost_var, 2),
+            "Variance %": round(var_pct, 1),
+            "Est. Profit ₹": round(est_profit, 2),
+            "Realized Profit ₹": round(real_profit, 2),
+            "Vendor": str(act_row.get("vendor_name", "")),
+            "Invoice No": str(act_row.get("invoice_no", "")),
+        })
+
+    var_df = pd.DataFrame(rows)
+    tot_est = float(var_df["Est. Purchase ₹"].sum())
+    tot_act = float(var_df["Actual Paid ₹"].sum())
+    real_profit = basic_quoted_total - tot_act
+    return var_df, {
+        "basic_quoted_total": basic_quoted_total,
+        "tot_est_purchase": tot_est,
+        "tot_actual_paid": tot_act,
+        "tot_cost_variance": tot_act - tot_est,
+        "est_profit": basic_quoted_total - tot_est,
+        "realized_profit": real_profit,
+        "realized_margin_pct": (real_profit / tot_act * 100.0) if tot_act > 0 else 0.0,
+        "overrun_items": int((var_df["Status"] == "🔴 Overrun").sum()),
+        "saved_items": int((var_df["Status"] == "🟢 Saved").sum()),
+    }
+
+
+def build_variance_excel(var_df: pd.DataFrame, v_sum: dict, quote_label: str) -> io.BytesIO:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Purchase_Variance_Audit"
+    font_title = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
+    font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_bold = Font(name="Calibri", size=10, bold=True, color="000000")
+    font_data = Font(name="Calibri", size=10, color="000000")
+    fill_hdr = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    fill_green = PatternFill(start_color="E2EFDA", end_color="E2EFDA", fill_type="solid")
+    fill_red = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+    thin = Side(style="thin", color="BFBFBF")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.merge_cells("A1:O1")
+    c_t = ws.cell(row=1, column=1, value=f"QUOTED VS. ACTUAL PURCHASE VARIANCE REPORT — {quote_label}")
+    c_t.font = font_title; c_t.fill = fill_hdr; c_t.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 28
+
+    for ri, (k1, v1, k2, v2) in enumerate([
+        ("Quoted Basic Sales (INR)", v_sum["basic_quoted_total"], "Estimated Purchase Cost (INR)", v_sum["tot_est_purchase"]),
+        ("Actual Paid Cost (INR)", v_sum["tot_actual_paid"], "Total Cost Variance (INR)", v_sum["tot_cost_variance"]),
+        ("Estimated Profit (INR)", v_sum["est_profit"], "True Realized Profit (INR)", v_sum["realized_profit"]),
+    ], start=3):
+        ws.cell(row=ri, column=1, value=k1).font = font_bold
+        c1 = ws.cell(row=ri, column=3, value=round(v1, 2)); c1.font = font_bold; c1.number_format = "#,##0.00"
+        ws.cell(row=ri, column=5, value=k2).font = font_bold
+        c2 = ws.cell(row=ri, column=8, value=round(v2, 2)); c2.font = font_bold; c2.number_format = "#,##0.00"
+
+    hdr_r = 7
+    cols = list(var_df.columns)
+    for ci, col_name in enumerate(cols, start=1):
+        c = ws.cell(row=hdr_r, column=ci, value=col_name)
+        c.font = font_hdr; c.fill = fill_hdr; c.alignment = Alignment(horizontal="center", vertical="center"); c.border = bdr
+    ws.row_dimensions[hdr_r].height = 24
+
+    for ri, (_, r) in enumerate(var_df.iterrows(), start=hdr_r + 1):
+        r_fill = fill_red if r["Status"] == "🔴 Overrun" else (fill_green if r["Status"] == "🟢 Saved" else None)
+        for ci, col_name in enumerate(cols, start=1):
+            c = ws.cell(row=ri, column=ci, value=r[col_name])
+            c.font = font_data; c.border = bdr
+            if r_fill:
+                c.fill = r_fill
+            if isinstance(r[col_name], (int, float)):
+                c.number_format = "#,##0.00"; c.alignment = Alignment(horizontal="right")
+    for ci in range(1, len(cols) + 1):
+        ws.column_dimensions[get_column_letter(ci)].width = 40 if cols[ci - 1] == "Sub Material" else 16
+    ws.freeze_panes = "A8"
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return buf
+
+
+# ============================================================
+# 🚚 1-CLICK DISPATCH PACK (PACKING LIST + QR CARTON LABELS)
+# ============================================================
+def build_packing_list_excel(pack_df: pd.DataFrame, dmeta: dict) -> io.BytesIO:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Packing_List"
+
+    font_title = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    font_hdr = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+    font_cat = Font(name="Calibri", size=11, bold=True, color="1F4E78")
+    font_data = Font(name="Calibri", size=10, color="000000")
+    fill_hdr = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    fill_box = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
+    thin = Side(style="thin", color="BFBFBF")
+    bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    ws.merge_cells("A1:G1")
+    c_t = ws.cell(row=1, column=1, value=f"{dmeta['company_name'].upper()} — SITE PACKING LIST & DELIVERY CHALLAN")
+    c_t.font = font_title; c_t.fill = fill_hdr; c_t.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 30
+
+    for r_i, (k1, v1, k2, v2) in enumerate([
+        ("Challan / DC No:", dmeta["challan_no"], "Dispatch Date:", dmeta["dispatch_date"]),
+        ("Quotation / Job Ref:", f"{dmeta['annexure_no']} (Rev {dmeta['revision']})", "Vehicle / LR No:", dmeta["vehicle_no"]),
+        ("Customer:", dmeta["customer"], "Transporter:", dmeta["transporter"]),
+        ("Project / Site:", dmeta["project"], "Total Cartons:", str(pack_df["Box No"].nunique())),
+    ], start=3):
+        ws.cell(row=r_i, column=1, value=k1).font = font_cat
+        ws.merge_cells(start_row=r_i, start_column=2, end_row=r_i, end_column=4)
+        ws.cell(row=r_i, column=2, value=v1).font = font_data
+        ws.cell(row=r_i, column=5, value=k2).font = font_cat
+        ws.merge_cells(start_row=r_i, start_column=6, end_row=r_i, end_column=7)
+        ws.cell(row=r_i, column=6, value=v2).font = font_data
+
+    hdr_row = 8
+    headers = ["Box No", "Sr", "Main Material Group", "Material Description", "Dispatch QTY", "Gross Wt / Remark", "Site Check"]
+    for ci, h in enumerate(headers, start=1):
+        c = ws.cell(row=hdr_row, column=ci, value=h)
+        c.font = font_hdr; c.fill = fill_hdr; c.alignment = Alignment(horizontal="center", vertical="center"); c.border = bdr
+    ws.row_dimensions[hdr_row].height = 24
+
+    cur_r = hdr_row + 1
+    for box_no, grp in pack_df.groupby("Box No", sort=True):
+        ws.merge_cells(start_row=cur_r, start_column=1, end_row=cur_r, end_column=7)
+        ws.cell(row=cur_r, column=1, value=f"{box_no}  —  {len(grp)} Line Item(s)  |  Total Units: {grp['Dispatch QTY'].sum():,.0f}").font = font_cat
+        for ci in range(1, 8):
+            ws.cell(row=cur_r, column=ci).fill = fill_box; ws.cell(row=cur_r, column=ci).border = bdr
+        cur_r += 1
+        for sr, (_, item) in enumerate(grp.iterrows(), start=1):
+            for ci, v in enumerate([box_no, sr, item["Main Material"], item["Sub Material"], float(item["Dispatch QTY"]), item["Pack / Remark"], "[   ] OK"], start=1):
+                cell = ws.cell(row=cur_r, column=ci, value=v)
+                cell.font = font_data; cell.border = bdr
+                if ci in (1, 2, 7):
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif ci == 5:
+                    cell.number_format = "#,##0.##"; cell.alignment = Alignment(horizontal="right", vertical="center")
+                else:
+                    cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            cur_r += 1
+
+    cur_r += 2
+    ws.cell(row=cur_r, column=1, value="Packed By (Store): ______________________").font = font_cat
+    ws.cell(row=cur_r, column=5, value="Received at Site (Sign & Stamp): ______________________").font = font_cat
+
+    for ci, w in {1: 12, 2: 6, 3: 26, 4: 54, 5: 14, 6: 22, 7: 14}.items():
+        ws.column_dimensions[get_column_letter(ci)].width = w
+    ws.freeze_panes = "A9"
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE; ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return buf
+
+
+def build_packing_list_pdf(pack_df: pd.DataFrame, dmeta: dict, logo_bytes: bytes = None) -> io.BytesIO:
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=14)
+    pdf.add_page()
+
+    _pdf_add_logo_header(pdf, f"{dmeta.get('company_name', 'DISPATCH')} - PACKING LIST / CHALLAN", logo_bytes=logo_bytes)
+
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 32, 6, "Challan / DC No:", border=1)
+    pdf.set_font("Helvetica", "", 8.5);  _pdf_cell(pdf, 63, 6, safe_pdf_text(dmeta["challan_no"]), border=1)
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 30, 6, "Dispatch Date:", border=1)
+    pdf.set_font("Helvetica", "", 8.5);  _pdf_cell(pdf, 0, 6, safe_pdf_text(dmeta["dispatch_date"]), border=1, new_line=True)
+
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 32, 6, "Customer:", border=1)
+    pdf.set_font("Helvetica", "", 8.5);  _pdf_cell(pdf, 63, 6, safe_pdf_text(dmeta["customer"][:36]), border=1)
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 30, 6, "Vehicle / LR:", border=1)
+    pdf.set_font("Helvetica", "", 8.5);  _pdf_cell(pdf, 0, 6, safe_pdf_text(dmeta["vehicle_no"][:28]), border=1, new_line=True)
+
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 32, 6, "Project / Site:", border=1)
+    pdf.set_font("Helvetica", "", 8.5);  _pdf_cell(pdf, 108, 6, safe_pdf_text(dmeta["project"][:62]), border=1)
+    pdf.set_font("Helvetica", "B", 8.5); _pdf_cell(pdf, 28, 6, "Total Boxes:", border=1)
+    pdf.set_font("Helvetica", "B", 9);   _pdf_cell(pdf, 0, 6, str(pack_df["Box No"].nunique()), border=1, align="C", new_line=True)
+    pdf.ln(3)
+
+    widths = [18, 9, 98, 18, 31, 16]
+    headers = ["Box No", "Sr", "Material Description", "QTY", "Pack / Remark", "Check"]
+    aligns = ["C", "C", "L", "R", "L", "C"]
+
+    def draw_pk_hdr():
+        pdf.set_x(pdf.l_margin); pdf.set_fill_color(31, 78, 120); pdf.set_text_color(255, 255, 255); pdf.set_font("Helvetica", "B", 8)
+        for w, h in zip(widths, headers):
+            _pdf_cell(pdf, w, 7, h, border=1, align="C", fill=True)
+        pdf.ln(); pdf.set_text_color(0, 0, 0); pdf.set_font("Helvetica", "", 7.5)
+
+    draw_pk_hdr()
+    for box_no, grp in pack_df.groupby("Box No", sort=True):
+        if pdf.get_y() + 12 > pdf.page_break_trigger:
+            pdf.add_page(); draw_pk_hdr()
+        pdf.set_x(pdf.l_margin); pdf.set_fill_color(217, 225, 242); pdf.set_font("Helvetica", "B", 8)
+        cats = ", ".join(dict.fromkeys(grp["Main Material"].tolist()))[:75]
+        _pdf_cell(pdf, sum(widths), 6.2, safe_pdf_text(f"{box_no}  ({len(grp)} items)  |  {cats}"), border=1, fill=True, new_line=True)
+
+        pdf.set_font("Helvetica", "", 7.5)
+        for sr, (_, item) in enumerate(grp.iterrows(), start=1):
+            _draw_wrapped_table_row(
+                pdf, widths=widths,
+                values=[str(box_no), str(sr), str(item["Sub Material"]), f"{float(item['Dispatch QTY']):g}", str(item["Pack / Remark"]), "[  ]"],
+                aligns=aligns, line_h=4.0, min_h=6.2, fill=False, on_page_break=draw_pk_hdr,
+            )
+
+    if pdf.get_y() + 25 > pdf.page_break_trigger:
+        pdf.add_page()
+    pdf.ln(8); pdf.set_font("Helvetica", "B", 8.5)
+    _pdf_cell(pdf, 95, 6, "Packed & Verified By (Store): _____________________")
+    _pdf_cell(pdf, 95, 6, "Received at Site (Sign & Stamp): _____________________", new_line=True)
+
+    raw_pdf = pdf.output() if IS_FPDF2 else pdf.output(dest="S")
+    pdf_bytes = raw_pdf.encode("latin-1") if isinstance(raw_pdf, str) else bytes(raw_pdf)
+    buf = io.BytesIO(pdf_bytes); buf.seek(0)
+    return buf
+
+
+def build_qr_carton_labels_pdf(pack_df: pd.DataFrame, dmeta: dict) -> io.BytesIO:
+    """Generates a printable A4 2x3 sticker sheet PDF (6 carton QR labels per page)."""
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=False)
+
+    boxes = list(pack_df.groupby("Box No", sort=True))
+    total_boxes = len(boxes)
+    card_w, card_h = 90.0, 86.0
+    x_positions, y_positions = [12.0, 108.0], [12.0, 104.0, 196.0]
+
+    for idx, (box_no, grp) in enumerate(boxes):
+        slot = idx % 6
+        if slot == 0:
+            pdf.add_page()
+        x0, y0 = x_positions[slot % 2], y_positions[slot // 2]
+
+        pdf.set_draw_color(31, 78, 120); pdf.set_line_width(0.6); pdf.rect(x0, y0, card_w, card_h)
+        pdf.set_fill_color(31, 78, 120); pdf.rect(x0, y0, card_w, 10, style="F")
+        pdf.set_xy(x0 + 2, y0 + 1.5); pdf.set_text_color(255, 255, 255); pdf.set_font("Helvetica", "B", 9.5)
+        _pdf_cell(pdf, card_w - 4, 7, safe_pdf_text(f"{dmeta['company_name'][:26]}  |  {box_no} ({idx+1}/{total_boxes})"))
+
+        cats = ", ".join(dict.fromkeys(grp["Main Material"].tolist()))
+        preview_items = "; ".join([f"{r['Sub Material'][:26]} x{float(r['Dispatch QTY']):g}" for _, r in grp.head(6).iterrows()])
+        qr_payload = f"DC:{dmeta['challan_no']}|JOB:{dmeta['annexure_no']}-R{dmeta['revision']}|BOX:{box_no}({idx+1}/{total_boxes})|CUST:{dmeta['customer'][:25]}|ITEMS:{len(grp)}|{preview_items}"
+
+        qr_x, qr_y, qr_size = x0 + card_w - 32.0, y0 + 13.0, 29.0
+        if HAS_QRCODE:
+            tmp_qr = None
+            try:
+                qr_img = qrcode.make(qr_payload)
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                    qr_img.save(tf.name); tmp_qr = tf.name
+                pdf.image(tmp_qr, x=qr_x, y=qr_y, w=qr_size, h=qr_size)
+            finally:
+                if tmp_qr and os.path.exists(tmp_qr):
+                    try: os.remove(tmp_qr)
+                    except Exception: pass
+        else:
+            pdf.set_draw_color(180, 180, 180); pdf.rect(qr_x, qr_y, qr_size, qr_size)
+            pdf.set_xy(qr_x + 2, qr_y + 11); pdf.set_text_color(120, 120, 120); pdf.set_font("Helvetica", "", 6.5)
+            _pdf_cell(pdf, qr_size - 4, 4, "Install qrcode", align="C")
+
+        pdf.set_text_color(0, 0, 0); info_w = card_w - 36.0
+        for row_y, fnt, sz, txt in [
+            (13.0, "B", 8,   f"DC: {dmeta['challan_no'][:22]}"),
+            (18.0, "",  7.5, f"Job: {dmeta['annexure_no']} (Rev {dmeta['revision']})"),
+            (23.0, "B", 7.5, f"To: {dmeta['customer'][:26]}"),
+            (28.0, "",  7,   f"Site: {dmeta['project'][:28]}"),
+            (33.0, "B", 7.5, f"Group: {cats[:26]}"),
+            (38.0, "",  7,   f"Date: {dmeta['dispatch_date']} | Items: {len(grp)}"),
+        ]:
+            pdf.set_xy(x0 + 2.5, y0 + row_y); pdf.set_font("Helvetica", fnt, sz)
+            _pdf_cell(pdf, info_w, 4.5, safe_pdf_text(txt))
+
+        pdf.set_draw_color(200, 200, 200); pdf.set_line_width(0.3); pdf.line(x0 + 2, y0 + 44.5, x0 + card_w - 2, y0 + 44.5)
+        pdf.set_xy(x0 + 2.5, y0 + 46.0); pdf.set_font("Helvetica", "B", 7); _pdf_cell(pdf, card_w - 5, 4, "BOX CONTENTS:")
+
+        pdf.set_font("Helvetica", "", 6.5); cur_y = y0 + 50.5
+        for _, r_it in grp.head(7).iterrows():
+            pdf.set_xy(x0 + 2.5, cur_y)
+            _pdf_cell(pdf, card_w - 5, 4.2, safe_pdf_text(f"- {str(r_it['Sub Material'])[:44]}  (Qty: {float(r_it['Dispatch QTY']):g})"))
+            cur_y += 4.3
+        if len(grp) > 7:
+            pdf.set_xy(x0 + 2.5, cur_y); pdf.set_font("Helvetica", "I", 6.5)
+            _pdf_cell(pdf, card_w - 5, 4, f"... + {len(grp) - 7} more item(s) — see Packing List")
+
+    raw_pdf = pdf.output() if IS_FPDF2 else pdf.output(dest="S")
+    pdf_bytes = raw_pdf.encode("latin-1") if isinstance(raw_pdf, str) else bytes(raw_pdf)
+    buf = io.BytesIO(pdf_bytes); buf.seek(0)
+    return buf
+
+
+# ============================================================
 # MANAGER LOCK, SHARE SUMMARY & ANALYTICS HELPERS
 # ============================================================
 def get_admin_pin() -> str:
@@ -2687,13 +3212,14 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_quote, tab_master, tab_stock, tab_alias, tab_history, tab_analytics, tab_cloud = st.tabs(
+tab_quote, tab_master, tab_stock, tab_alias, tab_history, tab_exec, tab_analytics, tab_cloud = st.tabs(
     [
         "🚀 Generate Quotation",
         f"🗄️ Mastersheet ({len(master_df)})",
         f"🏭 Store Stock ({len(store_stock_df)})",
         f"🧠 Alias Memory ({len(alias_df)})",
         f"📜 History & Compare ({len(history_list)})",
+        "🛠️ Execution & Audit",
         "📈 Analytics",
         "☁️ Cloud Sync & Secrets",
     ]
@@ -3048,13 +3574,14 @@ with tab_quote:
                                             )
                                             chosen_match = top_sugg[selected_opt]
 
+                                        _purchase_disp = f"₹{chosen_match['purchase_price']:,.2f}" if is_manager else "🔒 Locked"
                                         st.markdown(
                                             f'<div class="{master_box_cls}">'
                                             f'<b>Selected Mastersheet Item ({chosen_match["score"]}% match):</b><br>'
                                             f'{chosen_match["sub_material"]}<br>'
                                             f'<span style="font-size:0.85rem;opacity:0.88;">'
                                             f'Group: <b>{chosen_match["main_material"]}</b> &nbsp;|&nbsp; '
-                                            f'Purchase List: <b>₹{chosen_match["purchase_price"]:,.2f}</b> &nbsp;|&nbsp; '
+                                            f'Purchase List: <b>{_purchase_disp}</b> &nbsp;|&nbsp; '
                                             f'Discount: <b>{chosen_match["discount"]:g}%</b></span>'
                                             f'</div>',
                                             unsafe_allow_html=True,
@@ -3353,16 +3880,13 @@ with tab_quote:
                     "Verify supplier prices before finalizing this quotation."
                 )
                 with st.expander(f"🔎 Inspect {len(stale_df)} Stale / Undated Rate Item(s) & Export Vendor RFQ"):
-                    st.dataframe(
-                        stale_df[["main_material", "sub_material", "qty", "purchase_price", "discount", "last_updated", "Rate Status"]],
-                        width="stretch",
-                        hide_index=True,
-                    )
+                    stale_cols = ["main_material", "sub_material", "qty", "purchase_price", "discount", "last_updated", "Rate Status"] if is_manager else ["main_material", "sub_material", "qty", "last_updated", "Rate Status"]
+                    st.dataframe(stale_df[stale_cols], width="stretch", hide_index=True)
                     sr1, sr2 = st.columns(2)
                     with sr1:
                         st.download_button(
                             "⬇️ Export Stale Items as Vendor RFQ (.xlsx)",
-                            data=build_stale_rfq_excel(stale_df),
+                            data=build_stale_rfq_excel(stale_df if is_manager else stale_df.drop(columns=["purchase_price", "discount"])),
                             file_name=f"Vendor_RFQ_StaleRates_{annexure_no}.xlsx",
                             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                             width="stretch",
@@ -3494,7 +4018,7 @@ with tab_quote:
 
             act1, act2 = st.columns(2)
             with act1:
-                if st.button("💾 Sync Edited Purchase Prices & Discounts Back to Mastersheet", width="stretch"):
+                if is_manager and st.button("💾 Sync Edited Purchase Prices & Discounts Back to Mastersheet", width="stretch"):
                     updated_master = master_df.copy()
                     updated_master["_k"] = updated_master["sub_material"].apply(strict_alnum_key)
                     for _, er in edited_items.iterrows():
@@ -3548,6 +4072,7 @@ with tab_quote:
                     }
                     hist.insert(0, snapshot)
                     save_history(hist)
+                    log_audit_event("Quotation", "APPROVED_SAVED" if (mgr_approved and is_manager) else "SAVED", f"Annexure {quote_meta['annexure_no']} Rev {quote_meta['revision']}", "-", f"Grand=₹{summary['grand_total_incl_gst']:,.2f} | Profit={profit_pct:g}%", f"Customer: {quote_meta['customer']}")
                     st.success(f"✅ Saved `Annexure {quote_meta['annexure_no']} (Rev {quote_meta['revision']})` to Quotation History!")
                     st.rerun()
 
@@ -3630,11 +4155,11 @@ with tab_quote:
                                         upd_st.at[idx0, "available_qty"] = max(0.0, float(upd_st.at[idx0, "available_qty"]) - float(sr["Issue from Store"]))
                                         upd_st.at[idx0, "last_updated"] = today_str
                                 save_store_stock(upd_st.drop(columns=["_k"]))
+                                log_audit_event("Store_Stock", "STOCK_DEDUCTED", f"Annexure {quote_meta['annexure_no']} Rev {int(revision_no)}", "-", f"Issued {int((split_df['Issue from Store'] > 0).sum())} item(s)", f"Cash Saved: ₹{stock_sum['total_cash_saved']:,.2f}")
                                 st.success("✅ Deducted issued quantities from Live Store Stock!")
                                 st.rerun()
 
             st.markdown("### 📥 Download Quotations")
-            internal_xl = build_internal_quotation_excel(calc_df, quote_meta, summary, profit_pct, default_make, audit_df)
             customer_xl = build_customer_quotation_excel(calc_df, quote_meta, summary, default_make, logo_bytes=logo_bytes)
 
             d1, d2, d3 = st.columns(3)
@@ -3642,7 +4167,7 @@ with tab_quote:
                 if is_manager:
                     st.download_button(
                         label=f"⬇️ Internal Costing Excel (Rev {int(revision_no)})",
-                        data=internal_xl,
+                        data=build_internal_quotation_excel(calc_df, quote_meta, summary, profit_pct, default_make, audit_df),
                         file_name=f"quotation_{quote_meta['annexure_no']}_Rev{int(revision_no)}_INTERNAL.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         type="primary",
@@ -3890,13 +4415,16 @@ with tab_history:
                         st.session_state["loaded_history_quote"] = chosen_h
                         st.success("Loaded! Switch to **🚀 Generate Quotation** to edit & save next Rev.")
                 with hc2:
-                    st.download_button(
-                        "⬇️ Internal Excel",
-                        data=build_internal_quotation_excel(h_calc, h_meta, h_sum, float(chosen_h.get("profit_pct", 12)), chosen_h.get("default_make", "Reputed")),
-                        file_name=f"quotation_{h_meta['annexure_no']}_Rev{h_meta['revision']}_INTERNAL.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        width="stretch",
-                    )
+                    if is_manager:
+                        st.download_button(
+                            "⬇️ Internal Excel",
+                            data=build_internal_quotation_excel(h_calc, h_meta, h_sum, float(chosen_h.get("profit_pct", 12)), chosen_h.get("default_make", "Reputed")),
+                            file_name=f"quotation_{h_meta['annexure_no']}_Rev{h_meta['revision']}_INTERNAL.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            width="stretch",
+                        )
+                    else:
+                        st.caption("🔒 Internal Excel")
                 with hc3:
                     st.download_button(
                         "⬇️ Customer Excel",
@@ -3915,7 +4443,8 @@ with tab_history:
                             width="stretch",
                         )
                 with hc5:
-                    if st.button("🗑️ Delete", width="stretch"):
+                    if is_manager and st.button("🗑️ Delete", width="stretch"):
+                        log_audit_event("Quotation_History", "DELETED", f"Annexure {chosen_h.get('annexure_no')} Rev {chosen_h.get('revision')}", f"Grand=₹{float(chosen_h.get('grand_total', 0)):,.2f}", "REMOVED", f"Customer: {chosen_h.get('customer', '')}")
                         new_hist = [h for h in history_list if h.get("id") != chosen_h.get("id")]
                         save_history(new_hist)
                         st.success("Deleted snapshot.")
@@ -4127,3 +4656,278 @@ with tab_stock:
             st.rerun()
         except Exception as e:
             st.error(f"Import failed: {e}")
+
+
+# ============================================================
+# TAB 8: POST-ORDER EXECUTION & IMMUTABLE AUDIT LOG
+# ============================================================
+with tab_exec:
+    sub_var, sub_disp, sub_audit = st.tabs(
+        [
+            "📉 Purchase Variance Auditor",
+            "🚚 Dispatch Pack & QR Labels",
+            "🕵️ Immutable Audit Log",
+        ]
+    )
+
+    # --------------------------------------------------------
+    # SUB-TAB 1: QUOTED VS. ACTUAL PURCHASE VARIANCE AUDITOR
+    # --------------------------------------------------------
+    with sub_var:
+        st.subheader("📉 Quoted vs. Actual Purchase Variance Auditor")
+        if not is_manager:
+            st.warning("🔒 Unlock **Manager Mode** in the left sidebar to audit vendor invoices and realized project profits.")
+        elif not history_list:
+            st.info("Save at least one quotation in **History** first to compare quoted vs. actual supplier bills.")
+        else:
+            v_labels = [
+                f"Annexure {h['annexure_no']} (Rev {h['revision']}) — {h.get('customer', 'N/A')} | Basic ₹{float(h.get('basic_total', 0)):,.2f}"
+                for h in history_list
+            ]
+            v_idx = st.selectbox("Select Saved Quotation to Audit:", options=range(len(v_labels)), format_func=lambda i: v_labels[i], key="var_quote_sel")
+            q_snap = history_list[v_idx]
+            q_items = pd.DataFrame(q_snap.get("items", []))
+            q_calc, q_sum = compute_commercials(
+                q_items, float(q_snap.get("profit_pct", 12)), float(q_snap.get("pf_pct", 0)), float(q_snap.get("gst_pct", 18))
+            )
+
+            up_invs = st.file_uploader(
+                "Upload Supplier Invoice File(s) (Excel / CSV) — or edit actual paid rates manually below:",
+                type=["xlsx", "xlsm", "xls", "csv", "tsv"],
+                accept_multiple_files=True,
+                key="var_inv_uploader",
+            )
+
+            inv_map = {}
+            if up_invs:
+                inv_dfs = [parse_supplier_invoice_file(f) for f in up_invs]
+                inv_dfs = [d for d in inv_dfs if not d.empty]
+                if inv_dfs:
+                    inv_all = pd.concat(inv_dfs, ignore_index=True)
+                    inv_all["_k"] = inv_all["sub_material"].apply(strict_alnum_key)
+                    for _, ir in inv_all.iterrows():
+                        inv_map[ir["_k"]] = ir.to_dict()
+                    st.success(f"📄 Parsed **{len(inv_all)} invoice line(s)** from {len(up_invs)} file(s). Auto-matched rates pre-filled below!")
+
+            # Build editable actuals grid pre-filled with matched invoice rates (or quoted estimates)
+            init_actuals = []
+            for _, r in q_calc.iterrows():
+                k = strict_alnum_key(r["sub_material"])
+                inv_hit = inv_map.get(k)
+                init_actuals.append({
+                    "sub_material": r["sub_material"],
+                    "actual_qty": float(inv_hit["actual_qty"]) if inv_hit else float(r.get("purchase_qty", r["qty"])),
+                    "actual_net_unit_rate": float(inv_hit["actual_net_unit_rate"]) if inv_hit else round(float(r["Net Purchase Unit"]), 2),
+                    "vendor_name": str(inv_hit["vendor_name"]) if inv_hit else "",
+                    "invoice_no": str(inv_hit["invoice_no"]) if inv_hit else "",
+                })
+
+            edited_actuals = st.data_editor(
+                pd.DataFrame(init_actuals),
+                width="stretch",
+                hide_index=True,
+                disabled=["sub_material"],
+                column_config={
+                    "sub_material": st.column_config.TextColumn("Sub Material", width="large"),
+                    "actual_qty": st.column_config.NumberColumn("Actual Bought QTY", min_value=0.0, format="%.2f"),
+                    "actual_net_unit_rate": st.column_config.NumberColumn("Actual Paid Net Unit ₹", min_value=0.0, format="%.2f"),
+                    "vendor_name": st.column_config.TextColumn("Supplier / Vendor"),
+                    "invoice_no": st.column_config.TextColumn("Bill / Invoice No"),
+                },
+                key=f"var_editor_{q_snap.get('id', v_idx)}",
+            )
+
+            var_df, v_sum = compute_purchase_variance(q_calc, edited_actuals, basic_quoted_total=q_sum["basic_total"])
+
+            vk1, vk2, vk3, vk4 = st.columns(4)
+            vk1.metric("Estimated Purchase Cost", f"₹ {v_sum['tot_est_purchase']:,.2f}")
+            vk2.metric("Actual Paid to Vendors", f"₹ {v_sum['tot_actual_paid']:,.2f}", delta=f"₹ {v_sum['tot_cost_variance']:+,.2f}", delta_color="inverse")
+            vk3.metric("Quoted Est. Profit", f"₹ {v_sum['est_profit']:,.2f}")
+            vk4.metric("True Realized Profit", f"₹ {v_sum['realized_profit']:,.2f}", delta=f"{v_sum['realized_margin_pct']:.1f}% realized")
+
+            st.dataframe(var_df, width="stretch", hide_index=True)
+
+            va1, va2 = st.columns([1.2, 1.8])
+            with va1:
+                st.download_button(
+                    "⬇️ Download Variance Audit Report (.xlsx)",
+                    data=build_variance_excel(var_df, v_sum, f"Annexure {q_snap['annexure_no']} Rev {q_snap['revision']}"),
+                    file_name=f"Variance_Audit_{q_snap['annexure_no']}_Rev{q_snap['revision']}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    width="stretch",
+                )
+            with va2:
+                upd_mode = st.radio(
+                    "Rate Update Mode:",
+                    ["Back-Calculate Gross List Rate (keep existing Discount %)", "Save Actual Net Rate directly (set Discount = 0%)"],
+                    horizontal=True,
+                    key="var_master_upd_mode",
+                )
+                if st.button("🔄 Update Mastersheet with Latest Actual Vendor Rates", type="primary", width="stretch"):
+                    upd_m = master_df.copy()
+                    upd_m["_k"] = upd_m["sub_material"].apply(strict_alnum_key)
+                    updated_cnt = 0
+                    for _, ar in edited_actuals.iterrows():
+                        act_u = float(ar["actual_net_unit_rate"])
+                        if act_u <= 0:
+                            continue
+                        ak = strict_alnum_key(ar["sub_material"])
+                        mask = upd_m["_k"] == ak
+                        if mask.any():
+                            idx0 = upd_m[mask].index[0]
+                            if upd_mode.startswith("Back-Calculate"):
+                                cur_d = float(upd_m.at[idx0, "discount"])
+                                new_list = act_u / (1.0 - cur_d / 100.0) if cur_d < 100.0 else act_u
+                                upd_m.at[idx0, "purchase_price"] = round(new_list, 2)
+                            else:
+                                upd_m.at[idx0, "purchase_price"] = round(act_u, 2)
+                                upd_m.at[idx0, "discount"] = 0.0
+                            updated_cnt += 1
+                    save_mastersheet(
+                        upd_m.drop(columns=["_k"]),
+                        audit_reason=f"Invoice Variance Sync (Job {q_snap['annexure_no']} Rev {q_snap['revision']})",
+                    )
+                    st.success(f"✅ Updated {updated_cnt} Mastersheet item(s) with latest actual vendor rates & recorded in Audit Log!")
+                    st.rerun()
+
+    # --------------------------------------------------------
+    # SUB-TAB 2: 1-CLICK DISPATCH PACK (PACKING LIST + QR LABELS)
+    # --------------------------------------------------------
+    with sub_disp:
+        st.subheader("🚚 1-Click Dispatch Pack (Site Packing List + QR Carton Labels)")
+        if not history_list:
+            st.info("Save a quotation in **History** first to generate its Site Packing List & QR Carton Labels.")
+        else:
+            dp_labels = [
+                f"Annexure {h['annexure_no']} (Rev {h['revision']}) — {h.get('customer', 'N/A')} ({h.get('item_count', len(h.get('items', [])))} items)"
+                for h in history_list
+            ]
+            dp_idx = st.selectbox("Select Order / Quotation to Dispatch:", options=range(len(dp_labels)), format_func=lambda i: dp_labels[i], key="disp_quote_sel")
+            d_snap = history_list[dp_idx]
+
+            dc1, dc2, dc3, dc4 = st.columns(4)
+            with dc1:
+                challan_no = st.text_input("Delivery Challan / DC No", value=f"DC-{d_snap['annexure_no']}-01", key="dp_dc_no")
+            with dc2:
+                disp_date = st.text_input("Dispatch Date", value=datetime.now().strftime("%d-%m-%Y"), key="dp_date")
+            with dc3:
+                vehicle_no = st.text_input("Vehicle / LR No", placeholder="e.g. MH-12-XX-1234", key="dp_veh")
+            with dc4:
+                transporter = st.text_input("Transporter / Courier", value="By Road / Tempo", key="dp_trans")
+
+            # Auto-assign Box Numbers by Main Material group + pull Bin Location from Store Stock
+            st_bin_map = {}
+            if not store_stock_df.empty:
+                for _, sr in store_stock_df.iterrows():
+                    st_bin_map[strict_alnum_key(sr["sub_material"])] = str(sr.get("bin_location", "")).strip()
+
+            d_items = pd.DataFrame(d_snap.get("items", []))
+            cat_to_box = {cat: f"BOX-{i:02d}" for i, cat in enumerate(dict.fromkeys(d_items["main_material"].tolist()), start=1)}
+            pack_init = pd.DataFrame([
+                {
+                    "Box No": cat_to_box.get(r["main_material"], "BOX-01"),
+                    "Main Material": r["main_material"],
+                    "Sub Material": r["sub_material"],
+                    "Dispatch QTY": float(r.get("qty", 0.0)),
+                    "Pack / Remark": st_bin_map.get(strict_alnum_key(r["sub_material"]), ""),
+                }
+                for _, r in d_items.iterrows()
+            ])
+
+            st.caption("Edit **Box No** to combine or split cartons (e.g., move items into `BOX-01`, `BOX-02`), and add Gross Weight or Pack Notes.")
+            edited_pack = st.data_editor(
+                pack_init,
+                width="stretch",
+                hide_index=True,
+                key=f"pack_editor_{d_snap.get('id', dp_idx)}",
+                column_config={
+                    "Box No": st.column_config.TextColumn("Box / Carton No", required=True),
+                    "Main Material": st.column_config.TextColumn("Main Material", disabled=True),
+                    "Sub Material": st.column_config.TextColumn("Sub Material", width="large", disabled=True),
+                    "Dispatch QTY": st.column_config.NumberColumn("Dispatch QTY", min_value=0.0, format="%.2f"),
+                    "Pack / Remark": st.column_config.TextColumn("Bin / Gross Wt / Pack Note"),
+                },
+            )
+
+            dmeta = {
+                "company_name": d_snap.get("company_name", "Aryavarta Automation"),
+                "annexure_no": d_snap.get("annexure_no", ""),
+                "revision": d_snap.get("revision", 0),
+                "customer": d_snap.get("customer", ""),
+                "project": d_snap.get("project", ""),
+                "challan_no": challan_no.strip() or f"DC-{d_snap['annexure_no']}",
+                "dispatch_date": disp_date.strip(),
+                "vehicle_no": vehicle_no.strip() or "-",
+                "transporter": transporter.strip() or "-",
+            }
+
+            st.metric("Total Cartons Ready for Dispatch", int(edited_pack["Box No"].nunique()))
+
+            dl_p1, dl_p2, dl_p3 = st.columns(3)
+            with dl_p1:
+                st.download_button(
+                    "⬇️ Packing List & Challan (Excel)",
+                    data=build_packing_list_excel(edited_pack, dmeta),
+                    file_name=f"PackingList_{dmeta['challan_no']}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    type="primary",
+                    width="stretch",
+                )
+            with dl_p2:
+                if HAS_FPDF:
+                    st.download_button(
+                        "⬇️ Packing List & Challan (PDF)",
+                        data=build_packing_list_pdf(edited_pack, dmeta, logo_bytes=logo_bytes),
+                        file_name=f"PackingList_{dmeta['challan_no']}.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                    )
+            with dl_p3:
+                if HAS_FPDF:
+                    if not HAS_QRCODE:
+                        st.caption("⚠️ Add `qrcode[pil]>=7.4.2` to `requirements.txt` for QR images.")
+                    st.download_button(
+                        "⬇️ Printable QR Carton Labels (A4 PDF)",
+                        data=build_qr_carton_labels_pdf(edited_pack, dmeta),
+                        file_name=f"QR_Carton_Labels_{dmeta['challan_no']}.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                    )
+
+    # --------------------------------------------------------
+    # SUB-TAB 3: IMMUTABLE CHANGE & PRICE AUDIT LOG (READ-ONLY)
+    # --------------------------------------------------------
+    with sub_audit:
+        st.subheader("🕵️ Immutable Change & Price Audit Log (Read-Only)")
+        if not is_manager:
+            st.warning("🔒 Unlock **Manager Mode** in the left sidebar to view the immutable price & action audit trail.")
+        else:
+            audit_df_view = load_audit_log()
+            if audit_df_view.empty:
+                st.info("No audit events recorded yet. Any Mastersheet price edit, addition, deletion, Manager approval, or stock deduction will appear here automatically.")
+            else:
+                af1, af2 = st.columns([1.2, 2.0])
+                with af1:
+                    mod_filter = st.multiselect(
+                        "Filter Module:",
+                        options=sorted(audit_df_view["module"].unique().tolist()),
+                        default=sorted(audit_df_view["module"].unique().tolist()),
+                        key="audit_mod_filter",
+                    )
+                with af2:
+                    a_search = st.text_input("🔎 Search Audit Log (item, user, action, ref):", key="audit_search_in")
+
+                filt = audit_df_view[audit_df_view["module"].isin(mod_filter)]
+                if a_search.strip():
+                    q_low = a_search.strip().lower()
+                    filt = filt[filt.apply(lambda r: q_low in " ".join(r.values).lower(), axis=1)]
+
+                st.caption(f"Showing **{len(filt)}** immutable event(s) (newest first). Entries cannot be edited or deleted from the UI.")
+                st.dataframe(filt, width="stretch", hide_index=True)
+
+                st.download_button(
+                    "⬇️ Export Audit Log CSV",
+                    data=filt.to_csv(index=False).encode("utf-8-sig"),
+                    file_name=f"SundryQuote_Audit_Log_{date.today().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                )
